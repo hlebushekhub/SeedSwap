@@ -18,6 +18,12 @@ The Library action **Unload from host** finds the built-in entry for the donor t
 
 A Switch 2 Edition package may use a Switch 1 base title ID while running under a native Switch 2 donor. The code treats this as an explicit exception, not general cross-platform compatibility. It requires the package metadata to identify the edition, the embedded Upgrade Pack/AOC mount metadata to be consistent, and the preserved original `target.npdm` to match its recorded SHA-256. Locally extracted AOC data is marked unverified unless its original NCA signature provenance is verified; the UI displays a warning rather than silently treating it as signed.
 
+## NSP/NSZ/XCI/XCZ Convert donor selection
+
+- A new conversion chooses the preferred donor from the package's application-ID platform family (`0x01` for Switch 1, `0x04` for native Switch 2), independently of the Host currently shown in the UI.
+- Updating an existing library entry keeps its assigned donor. A Switch 2 Edition entry retains the explicit Switch 2 Edition routing exception.
+- The normal NPDM compatibility checks remain enabled; Convert does not bypass host/target validation.
+
 ## NUP v1 installer
 
 - Place decrypted `.nup` packages directly in `SD:/nups/`. SeedSwap scans this folder; it does not require a `games` subfolder.
@@ -37,7 +43,7 @@ The branch supports a split RomFS representation using `romfs.parts/partNNN.bin`
 
 The install-image directory is `/kaihen-seedsow/ml/install`, rather than `/kaihen/ml/install`. This keeps SeedSwap's image, host-slot metadata, and save-guard configuration separate from other kaiHEN/CivSwitch installations that use the generic path.
 
-**Integration note:** this is the path expected by the original console-tested 0.12.16 C-source snapshot and the 0.12.17 follow-up build. The bundled 0.12.x `sd/`, `save/`, and loader build assets in the original repository still contain `/kaihen` references. A complete installable release must port the same namespace into the SD-stage scripts and image-generation tools. The local console readback used to verify the path is not committed: its generated host list and install image are device-specific.
+**Integration note:** this is the path expected by the original console-tested 0.12.16 C-source snapshot and the 0.12.18 follow-up build. The bundled 0.12.x `sd/`, `save/`, and loader build assets in the original repository still contain `/kaihen` references. A complete installable release must port the same namespace into the SD-stage scripts and image-generation tools. The local console readback used to verify the path is not committed: its generated host list and install image are device-specific.
 
 ## Build and test
 

@@ -232,11 +232,16 @@ static void phase(ProgressFn cb, float from, float to) {
     g_to = to;
 }
 
-// ---- the host's NPDM (hosts.h): the shown host's, or the one whose folder holds the game
-
-static bool host_npdm(const Library *L, const Game *old, uint8_t **out, size_t *n, char *err, size_t errn) {
-    const Host *h = old && old->host >= 0 ? lib_game_host(L, old) : lib_host(L);
-    return hosts_npdm(h, out, n, err, errn);
+// ---- the host's NPDM (hosts.h): keep an existing game's donor; otherwise choose the preferred
+// donor for the package's platform. Convert builds a library entry, so the currently displayed
+// Hosts context must not decide which platform's NPDM is embedded in it.
+static const Host *convert_target_host(const Library *L, const Game *old, uint64_t app_id) {
+    if (old && old->host >= 0) return lib_game_host(L, old);
+    Game target = {0};
+    target.title_id = app_id;
+    target.host = -1;
+    target.switch2_edition = old && old->switch2_edition;
+    return lib_game_target_host(L, &target);
 }
 
 // ---- files
@@ -404,9 +409,7 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
     snprintf(gdir, sizeof(gdir), SS_ROOT "/games/%s", id);
     int lib = library_index(L, c->program_id);
     Game *old = lib >= 0 ? &L->games[lib] : NULL;
-    snprintf(folder, sizeof(folder), "%s", old && old->active ? lib_host(L)->dir : gdir);
-    snprintf(part_romfs, sizeof(part_romfs), "%s/romfs.bin.part", gdir);
-    snprintf(part_exefs, sizeof(part_exefs), "%s/exefs.nsp.part", gdir);
+    const Host *target_host = convert_target_host(L, old, plan->app_id);
     bool new_dir = false, ok = false;
     Nca base = {0}, patch = {0};
     bool have_patch = false;
@@ -425,12 +428,21 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
         snprintf(err, errn, "The program is no longer in the dump.");
         goto done;
     }
+    if (!target_host) {
+        const char *platform = (plan->app_id >> 56) == 0x01 ? "Switch 1" :
+                               (plan->app_id >> 56) == 0x04 ? "native Switch 2" : "matching platform";
+        snprintf(err, errn, "No %s donor is configured. Add one in Hosts (-) first.", platform);
+        goto done;
+    }
+    snprintf(folder, sizeof(folder), "%s", old && old->active ? target_host->dir : gdir);
+    snprintf(part_romfs, sizeof(part_romfs), "%s/romfs.bin.part", gdir);
+    snprintf(part_exefs, sizeof(part_exefs), "%s/exefs.nsp.part", gdir);
     if (!nca_open(d.base, progs[pi].base_entry, &base, err, errn)) goto done;
     if (progs[pi].patch_entry >= 0) {
         if (!nca_open(d.update, progs[pi].patch_entry, &patch, err, errn)) goto done;
         have_patch = true;
     }
-    if (!host_npdm(L, old, &host, &host_n, err, errn)) goto done;
+    if (!hosts_npdm(target_host, &host, &host_n, err, errn)) goto done;
     if (cb && !cb(0.0f, "Reading the game's code")) {
         snprintf(err, errn, "Stopped.");
         goto done;
@@ -517,9 +529,8 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
                     &npdm, err, errn)) goto done;
     if (!stage_image(&x, npdm, host_n, &image, &unpadded, err, errn)) goto done;
     PolicyLine pol[12];
-    const Host *ph = old && old->host >= 0 ? lib_game_host(L, old) : lib_host(L);
     int npol = stage_policy(x.game_npdm, x.game_npdm_size, host, host_n,
-                            device_fix ? 2 : fixes_imports(main_nso, DEVICE_SAVE) ? 1 : 0, ph->name, pol, 12);
+                            device_fix ? 2 : fixes_imports(main_nso, DEVICE_SAVE) ? 1 : 0, target_host->name, pol, 12);
     for (int i = 0; i < npol; i++) {
         app_log("convert %s: %s%s", id, pol[i].level == POLICY_BLOCKER ? "PROBLEM: " : pol[i].level == POLICY_WARNING ? "WARNING: " : "",
                 pol[i].text);

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #ifndef SEEDSWAP_VERSION
-#define SEEDSWAP_VERSION "0.12.17"
+#define SEEDSWAP_VERSION "0.12.18"
 #endif
 
 void ui_init(void);
