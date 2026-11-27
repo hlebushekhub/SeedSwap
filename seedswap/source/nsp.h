@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Game dumps on the SD card (.nsp, .nsz, .xci, .xcz) and decrypted Switch 2 NUP packages.
+// Dumps are scanned in /nups, /seedswap/nsp, and the SD root; NUP files are read from /nups.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>

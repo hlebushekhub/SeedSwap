@@ -1616,7 +1616,7 @@ static void draw_convert(void) {
         panel((Rect){area.x, area.y, area.w, LIST_H - 8});
         gfx_text(FONT_BODY_BOLD, area.x + 28, area.y + 28, C_TEXT, "No game packages found");
         gfx_text_wrap(FONT_SMALL, area.x + 28, area.y + 64, area.w - 56, 7, C_DIM,
-                      "Put NSP/NSZ/XCI/XCZ dumps in SD:/seedswap/nsp or the SD root. Put decrypted Switch 2 .nup packages in SD:/nups. Press Y to refresh.");
+                      "Put NSP/NSZ/XCI/XCZ dumps in SD:/nups, SD:/seedswap/nsp or the SD root. Put decrypted Switch 2 .nup packages in SD:/nups. Press Y to refresh.");
     }
     for (int k = 0; k < per && U.scroll[TAB_CONVERT] + k < U.nsp_count; k++) {
         int i = U.scroll[TAB_CONVERT] + k;
@@ -1629,7 +1629,7 @@ static void draw_convert(void) {
         gfx_round((Rect){r.x + 14, r.y + 14, 48, 48}, 12, RGBA(kc & 0xff, (kc >> 8) & 0xff, (kc >> 16) & 0xff, 45));
         text_center(FONT_BODY_BOLD, (Rect){r.x + 14, r.y + 14, 48, 48}, kc,
                     n->is_nup ? "N" : n->kind == NSP_BASE ? "G" : n->kind == NSP_UPDATE ? "U" : n->kind == NSP_DLC ? "D" : "?");
-        gfx_text_ellipsis(FONT_BODY_BOLD, r.x + 78, r.y + 10, r.w - 96, C_TEXT, n->name[0] ? n->name : n->file);
+        gfx_text_ellipsis(FONT_BODY_BOLD, r.x + 78, r.y + 10, r.w - 96, C_TEXT, n->file);
         char sub[112], sz[32];
         fmt_bytes(n->size, sz, sizeof(sz));
         if (n->is_nup)
@@ -1648,7 +1648,7 @@ static void draw_convert(void) {
     if (sel) {
         NspInfo *n = &U.nsps[U.sel[TAB_CONVERT]];
         if (!n->inspected) nsp_inspect(n);
-        y += gfx_text_wrap(FONT_TITLE, x, y, w, 2, C_TEXT, n->name[0] ? n->name : n->file) + 6;
+        y += gfx_text_wrap(FONT_TITLE, x, y, w, 2, C_TEXT, n->file) + 6;
         gfx_text_ellipsis(FONT_SMALL, x, y, w, C_FAINT, n->path);
         y += 40;
         if (n->is_nup) {
@@ -1901,8 +1901,7 @@ static void nup_confirm(const NspInfo *n) {
         snprintf(details + now, sizeof(details) - now,
                  "\n\nThis NUP is older than the version in your library. Press X to install the older version; A keeps the current one.");
     }
-    const char *name = n->name[0] ? n->name : n->file;
-    snprintf(U.dlg_title, sizeof(U.dlg_title), "%s %s?", gi >= 0 ? "Update" : "Install", name);
+    snprintf(U.dlg_title, sizeof(U.dlg_title), "%s %s?", gi >= 0 ? "Update" : "Install", n->file);
     snprintf(U.dlg_body, sizeof(U.dlg_body), "%s\n\nNo prod.keys are required: NUP already contains decrypted Switch 2 game files.", details);
 }
 

@@ -21,6 +21,7 @@ A Switch 2 Edition package may use a Switch 1 base title ID while running under 
 ## NUP v1 installer
 
 - Place decrypted `.nup` packages directly in `SD:/nups/`. SeedSwap scans this folder; it does not require a `games` subfolder.
+- Ordinary `.nsp`, `.nsz`, `.xci`, and `.xcz` dumps are also scanned in `SD:/nups/` and appear in Convert alongside files from `SD:/seedswap/nsp/` and the SD root.
 - The reader validates the `NUP` superblock, TOC SHA-256, package and directory records, file extents, package identity UUID, and each file's SHA-256. Zstandard-compressed payloads are decompressed while installing.
 - NUP is already decrypted input, so this installer does not need `prod.keys` and does not decrypt Nintendo NCA/NSP files.
 - The current installer accepts native Switch 2 packages containing a base game and optionally the newest full update in the same NUP. An update-only package can be inspected but cannot be installed by itself.
@@ -36,7 +37,7 @@ The branch supports a split RomFS representation using `romfs.parts/partNNN.bin`
 
 The install-image directory is `/kaihen-seedsow/ml/install`, rather than `/kaihen/ml/install`. This keeps SeedSwap's image, host-slot metadata, and save-guard configuration separate from other kaiHEN/CivSwitch installations that use the generic path.
 
-**Integration note:** this is the path expected by the tested 0.12.16 C-source snapshot. The bundled 0.12.x `sd/`, `save/`, and loader build assets in the original repository still contain `/kaihen` references. A complete installable release must port the same namespace into the SD-stage scripts and image-generation tools. The local console readback used to verify the path is not committed: its generated host list and install image are device-specific.
+**Integration note:** this is the path expected by the original console-tested 0.12.16 C-source snapshot and the 0.12.17 follow-up build. The bundled 0.12.x `sd/`, `save/`, and loader build assets in the original repository still contain `/kaihen` references. A complete installable release must port the same namespace into the SD-stage scripts and image-generation tools. The local console readback used to verify the path is not committed: its generated host list and install image are device-specific.
 
 ## Build and test
 

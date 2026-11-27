@@ -1,6 +1,6 @@
 # SeedSwap
 
-> **Experimental Switch 2 development branch:** this branch adds native Switch 2 donors, Switch 2 Edition handling, an on-console NUP v1 installer, and an **Unload from host** action. See [the implementation notes](docs/SWITCH2_NATIVE_NUP.md). This is a tested 0.12.16 source snapshot; it has not yet been ported to the newer upstream 1.0.1 tree. See [upstream handoff notes](docs/UPSTREAM_HANDOFF.md) before building a complete SD release.
+> **Experimental Switch 2 development branch:** this branch adds native Switch 2 donors, Switch 2 Edition handling, an on-console NUP v1 installer, and an **Unload from host** action. See [the implementation notes](docs/SWITCH2_NATIVE_NUP.md). This branch now carries the 0.12.17 follow-up fixes on top of the console-tested 0.12.16 snapshot; it has not yet been ported to the newer upstream 1.0.1 tree. See [upstream handoff notes](docs/UPSTREAM_HANDOFF.md) before building a complete SD release.
 
 SeedSwap lets you run Switch 1 and native Switch 2 games on a Switch 2 by running them in place of Seedsow Lullaby or another installed donor title.
 - It needs firmware 23.0.1 with kaiHEN.

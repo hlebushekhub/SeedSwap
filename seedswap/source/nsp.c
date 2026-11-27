@@ -116,7 +116,7 @@ static void scan_nup_dir(NspInfo *out, int max, int *count) {
 
 static int cmp_nsp(const void *a, const void *b) {
     const NspInfo *x = a, *y = b;
-    int c = strcasecmp(x->name, y->name);
+    int c = strcasecmp(x->file, y->file);
     if (c) return c;
     if (x->is_nup != y->is_nup) return x->is_nup ? -1 : 1;
     return x->kind - y->kind;
@@ -125,6 +125,7 @@ static int cmp_nsp(const void *a, const void *b) {
 int nsp_scan(NspInfo *out, int max) {
     int count = 0;
     scan_nup_dir(out, max, &count);
+    scan_dir(NUP_DIR, out, max, &count);  // also accept ordinary NSP/NSZ/XCI/XCZ dumps here
     scan_dir(NSP_DIR, out, max, &count);
     scan_dir("/", out, max, &count);
     qsort(out, (size_t)count, sizeof(NspInfo), cmp_nsp);
@@ -148,7 +149,8 @@ bool nsp_inspect(NspInfo *n) {
         n->title_id = summary.title_id;
         n->kind = NSP_BASE;
         n->with_update = summary.has_update;
-        if (summary.name[0]) snprintf(n->name, sizeof(n->name), "%s", summary.name);
+        // Keep the Convert list label tied to the SD filename. The NUP metadata name is still
+        // used by nup_install() when it creates the library entry.
         if (summary.display_version[0]) snprintf(n->version, sizeof(n->version), "%s", summary.display_version);
         n->ok = true;
         return true;
