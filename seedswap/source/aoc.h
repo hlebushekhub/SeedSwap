@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 // Building add-on content (DLC) into a hosted game (DLC.md, option B), the C port of the PC tools'
 // aoc_shim.py and romfs_append.py:
 //   * four functions of the game's own sdk get new bodies: CountAddOnContent / ListAddOnContent
@@ -32,6 +32,10 @@ typedef struct {
 bool aoc_main_uses(const NsoImage *main);
 // Finds everything in the game's sdk and main. False with a sentence in err when the game does not fit.
 bool aoc_locate(const NsoImage *sdk, const NsoImage *main, AocSites *out, char *err, size_t errn);
+// Same, but uses an explicitly supplied RomFS mount name when the game obtains it dynamically
+// from its per-thread filesystem context instead of passing a literal to MountRom.
+bool aoc_locate_with_mount_name(const NsoImage *sdk, const NsoImage *main, AocSites *out,
+                                const char *mount_name, char *err, size_t errn);
 // Writes the four bodies into sdk->image (text). Returns the number of changed instructions, or -1.
 int aoc_apply(NsoImage *sdk, const AocSites *s, const int *indices, int count, char *err, size_t errn);
 // Runs the four bodies of a patched sdk in the interpreter (compat/a64.c) with the called functions
@@ -63,6 +67,11 @@ typedef struct {
 // whose tables are read through `read`. The tail is placed at append_at (>= the end of the tables).
 bool romfs_plan(RomfsReadFn read, void *user, const uint8_t header[0x50], uint64_t append_at, const char *directory,
                 const RomfsNewFile *files, int count, RomfsPlan *out, char *err, size_t errn);
+// Same plan, but leaves the new file payloads outside the in-memory tail. The caller streams each
+// RomfsNewFile to file_offset[i], then writes tail at tables_at. This supports multi-gigabyte AOC.
+bool romfs_plan_stream(RomfsReadFn read, void *user, const uint8_t header[0x50], uint64_t append_at,
+                       const char *directory, const RomfsNewFile *files, int count, RomfsPlan *out,
+                       char *err, size_t errn);
 void romfs_plan_free(RomfsPlan *p);
 // Looks a file up through the hash tables of an image: true and (offset in the image, size).
 bool romfs_find(RomfsReadFn read, void *user, const uint8_t header[0x50], const char *path, uint64_t *offset,

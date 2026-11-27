@@ -4,7 +4,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SEEDSWAP_VERSION "0.12.0"
+#ifndef SEEDSWAP_VERSION
+#define SEEDSWAP_VERSION "0.12.16"
+#endif
 
 void ui_init(void);
 bool ui_input(uint64_t down);  // false = quit

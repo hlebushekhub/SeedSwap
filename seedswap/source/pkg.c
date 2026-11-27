@@ -666,7 +666,9 @@ static bool read_control(Pkg *p, int entry, PkgControl *out) {
         snprintf(icon_name, sizeof(icon_name), "icon_%s.dat", LANGS[i]);
         icon = romfs_file(img, (size_t)size, icon_name, &icon_len);
     }
-    if (icon && icon_len > 2 && icon[0] == 0xff && icon[1] == 0xd8 && (out->icon = malloc(icon_len))) {
+    bool jpeg = icon && icon_len > 2 && icon[0] == 0xff && icon[1] == 0xd8;
+    bool png = icon && icon_len > 8 && icon[0] == 0x89 && icon[1] == 0x50 && icon[2] == 0x4e && icon[3] == 0x47;
+    if ((jpeg || png) && (out->icon = malloc(icon_len))) {
         memcpy(out->icon, icon, icon_len);
         out->icon_size = icon_len;
     }

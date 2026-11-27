@@ -6,24 +6,24 @@ $(error "Please set DEVKITPRO in your environment")
 endif
 
 TARGET := seedswap
-VERSION := 0.12.0
+VERSION := 0.12.16
 BUILD := build
 PREFIX := $(DEVKITPRO)/devkitA64/bin/aarch64-none-elf-
 include $(DEVKITPRO)/libounce/switch2_cpu.mk
 
 ARCH := $(SWITCH2_CPU) -mtp=soft -fPIE
 CFLAGS := $(ARCH) -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -ffunction-sections -fdata-sections \
-    -D__SWITCH__ -D__SWITCH2__ \
+    -D__SWITCH__ -D__SWITCH2__ -DSEEDSWAP_VERSION=\"$(VERSION)\" \
     -I$(DEVKITPRO)/portlibs/switch2/include -I$(DEVKITPRO)/libounce/include -I$(DEVKITPRO)/portlibs/switch/include
 LDFLAGS := $(ARCH) -specs=$(DEVKITPRO)/libounce/switch.specs -Wl,--gc-sections
-LIBS := -L$(DEVKITPRO)/portlibs/switch2/lib -L$(DEVKITPRO)/libounce/lib -L$(DEVKITPRO)/portlibs/switch/lib -lzstd -lnx -lm
+LIBS := -L$(DEVKITPRO)/portlibs/switch2/lib -L$(DEVKITPRO)/libounce/lib -L$(DEVKITPRO)/portlibs/switch/lib -lzstd -lz -lnx -lm
 
 all: $(TARGET).nro
 
 $(BUILD):
 	mkdir -p $@
 
-SOURCES := main ui model util gfx nsp plat_switch font_data compat_game crypto dlcpkg dumpcheck users aoc dlc_game ncz pkg stage fixes compat_words convert hosts
+SOURCES := main ui model util gfx nsp nup plat_switch font_data compat_game crypto dlcpkg dumpcheck users aoc dlc_game ncz pkg stage fixes compat_words convert hosts
 COMPAT := a64 nsofile cmpt compat
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(SOURCES))) $(addprefix $(BUILD)/compat_,$(addsuffix .o,$(COMPAT))) \
     $(BUILD)/stb_impl.o
@@ -44,7 +44,7 @@ $(BUILD)/$(TARGET).elf: $(OBJS)
 	$(PREFIX)gcc $(LDFLAGS) $^ $(LIBS) -o $@
 
 $(BUILD)/$(TARGET).nacp: | $(BUILD)
-	$(DEVKITPRO)/tools/bin/nacptool --create "SeedSwap" "local" "$(VERSION)" $@
+	$(DEVKITPRO)/tools/bin/nacptool --create "SeedSwap" "Hleb" "$(VERSION)" $@
 
 $(TARGET).nro: $(BUILD)/$(TARGET).elf $(BUILD)/$(TARGET).nacp assets/icon.jpg
 	$(DEVKITPRO)/tools/bin/elf2nro $< $@ --nacp=$(BUILD)/$(TARGET).nacp --icon=assets/icon.jpg

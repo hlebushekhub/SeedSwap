@@ -1,33 +1,35 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Host titles (DESIGN.md "Hosts"): the installed Switch 1 games whose identity SeedSwap's games run
-// under. Each host has its own folder that the resident loader serves
-// (/ns2jb-modloader/contents/<id>/{exefs.nsp,romfs.bin}); a host with an empty folder runs as itself.
+// Host titles (DESIGN.md "Hosts"): installed Switch 1 or native Switch 2 applications whose identity
+// SeedSwap's games run under. A host and its Target normally share a platform family; a verified Switch 2 Edition may bridge a Switch 1 base NPDM to a native Switch 2 Host. Each host
+// has its own folder that the resident loader serves
+// (/ns2jb-modloader/contents/<id>/{exefs.nsp,romfs.bin,romfs.parts/partNNN.bin}); a host with an empty folder runs as itself.
 //
 //  * Which titles are hosts: the install image says so in hosts.ini (semi-untethered-port/tools/
 //    build_host_image.py), with spare slots (placeholder IDs no game has) that SeedSwap can give to
-//    another installed game. Without hosts.ini (older images) Seedsow Lullaby is the only host.
+//    another installed game. Without hosts.ini (older images) Seedsow Lullaby Demo is the only host.
 //  * A hosted game's main.npdm must be the host's own, signed one: Loader checks the code's
 //    verification data against the ACID key of the NPDM it is served, so a retitled Seedsow NPDM is
-//    refused. The host's NPDM comes from the loader's report: the runtime logs every listed title's
-//    main.npdm and code verification data ("Host NPDM" / "Host code info" rows) when it starts.
-//    SeedSwap keeps the ones that check out (ACID signature, program ID, the code data verifies under
+//    refused. SeedSwap accepts Switch 1 ACID (RSA-2048, header +0x200) and Switch 2 ACID (RSA-3072,
+//    header +0x300). The host's NPDM comes from the loader's report: the runtime logs every listed
+//    title's main.npdm and code verification data ("Host NPDM" / "Host code info" rows) when it starts.
+//    SeedSwap keeps the ones that check out (ACID signature, program ID, and CodeInfo signature under
 //    the NPDM's own key) in SD:/seedswap/hosts/<id>/.
 //  * Moving a game to another host rewrites only its exefs.nsp's main.npdm: the new host's NPDM with
 //    the game's process fields (pc/rehost.py does the same on the PC).
-//  * The system patches a Switch 1 program by the ID it runs as (cmptldr), so a host that has
-//    patches of its own would have them put into the hosted game; hosts_patch_check runs the patcher
-//    with the host's ID on the game's code and refuses the pair when it would change anything.
+//  * The system compatibility patcher applies to Switch 1 programs by the ID they run as (cmptldr).
+//    SeedSwap's Switch 1 compatibility patcher and host-patch conflict scan are skipped for native
+//    Switch 2 titles.
 // Plain C over the platform's file calls, so the PC tests run the same code.
 #pragma once
 #include "util.h"
 
 #define HOSTS_MAX 16
 #define HOST_SPARES_MAX 15
-#define INSTALL_DIR "/kaihen/ml/install"
+#define INSTALL_DIR "/kaihen-seedsow/ml/install"
 #define HOSTS_INI INSTALL_DIR "/hosts.ini"
 #define HOSTS_DIR SS_ROOT "/hosts"
 #define LOADER_LOGS "/ns2jb-modloader/logs"
-#define LEGACY_HOST_NPDM SS_ROOT "/system/seedsow-main.npdm"
+#define LEGACY_HOST_NPDM SS_ROOT "/system/seedsow-demo-main.npdm"
 // A host's data from the loader in the same boot: SeedSwap leaves an empty file here; the loader
 // (runtime with lfs_host_file, 2026-11-23) fills it the next time that title starts and closes it.
 // "HPRB", u32 1, u64 program, u32 npdm size, u32 info size, 8 zero bytes, npdm, info.
@@ -35,14 +37,15 @@
 #define HOST_FILE_BYTES 0x2800
 
 typedef struct {
-    uint64_t id;
+    uint64_t id;               // executable ProgramId (the loader's host key)
+    uint64_t application_id;   // NS ApplicationId (save-data key; may differ for Switch 2 Editions)
     char hex[17];
     char name[64];
     char dir[64];          // its overlay folder
     bool npdm;             // its main.npdm (and code data) is on the SD card (hosts_npdm checks them when read)
     // filled by lib_load (model.c)
     char active_id[24];    // state.ini: the game in its folder
-    bool overlay_present;
+    bool overlay_present, overlay_romfs_split, overlay_invalid;
     int64_t overlay_romfs, overlay_exefs;
     bool user_save;        // the play user has an account save for it
 } Host;
@@ -66,13 +69,19 @@ void hosts_hex(uint64_t id, char out[17]);
 // ---- NPDM
 uint64_t npdm_program(const uint8_t *npdm, size_t n);            // ACI0 program ID, 0 when not an NPDM
 bool npdm_acid_signed(const uint8_t *npdm, size_t n);            // Nintendo's ACID signature checks out
-// The code verification data (0x1a4 bytes: RSA-2048-PSS signature, SHA-256 at 0x180, flag at 0x1a0)
-// verifies under the NPDM's own ACID key.
+// The code verification data (0x1a4 bytes: 0x100-byte RSA-2048 signature for Switch 1 or
+// 0x180-byte RSA-3072 signature for Switch 2, SHA-256 at 0x180, flag at 0x1a0) verifies under
+// the NPDM's own ACID key.
 bool npdm_code_info_ok(const uint8_t *npdm, size_t n, const uint8_t *info, size_t in);
 // A host's own NPDM: signed, names `id`, its ACID allows `id`, and (info != NULL) its code data verifies.
 bool npdm_host_ok(const uint8_t *npdm, size_t n, uint64_t id, const uint8_t *info, size_t in, char *why, size_t whyn);
+// Checks a target NPDM against the already-validated host and its own ACID range. A Switch 1 NPDM may
+// cross to a Switch 2 Host only when the caller verified explicit Switch 2 Edition + signed Upgrade Pack + AOC shim metadata.
+bool npdm_target_for_host_ok(const uint8_t *host, size_t hn, const uint8_t *target, size_t tn, bool switch2_edition,
+                             char *why, size_t whyn);
 // The host's NPDM with the game's process fields (META 0x0C-0x20) from `game`. *out: malloc'd, hn bytes.
-bool npdm_for_game(const uint8_t *host, size_t hn, const uint8_t *game, size_t gn, uint8_t **out);
+bool npdm_for_game(const uint8_t *host, size_t hn, const uint8_t *game, size_t gn, bool switch2_edition,
+                   const uint8_t *identity_npdm, size_t identity_n, uint8_t **out, char *why, size_t whyn);
 
 // The host's signed main.npdm (malloc'd). Seedsow: also the file older SeedSwap versions kept
 // (LEGACY_HOST_NPDM) or one found in a game image built for it.
@@ -99,7 +108,8 @@ bool exefs_read_npdm(const char *path, uint8_t **npdm, size_t *n);
 // with the image's process fields; every other file is copied byte for byte, in the same order, and
 // the image keeps its padding. Written beside it, read back, then swapped in. *changed: false when
 // the image was already the host's.
-bool exefs_rehost(const char *path, const uint8_t *host_npdm, size_t hn, bool *changed, ProgressFn cb, char *err,
+bool exefs_rehost(const char *path, const uint8_t *host_npdm, size_t hn, bool switch2_edition,
+                   const uint8_t *identity_npdm, size_t identity_n, bool *changed, ProgressFn cb, char *err,
                   size_t errn);
 
 // ---- the install image's slots
@@ -108,6 +118,9 @@ bool exefs_rehost(const char *path, const uint8_t *host_npdm, size_t hn, bool *c
 // host. The three files are first copied to backup_dir. As build_host_image.py retitle.
 bool hostimg_retitle(const char *install_dir, uint64_t spare, uint64_t to, const char *backup_dir, char *err,
                      size_t errn);
+// Releases a registered donor slot and replaces its program ID with a fresh reserved spare ID.
+bool hostimg_release(const char *install_dir, uint64_t host, const char *backup_dir, uint64_t *spare_out,
+                     char *err, size_t errn);
 
 // The install image's save guard lets games open the Seedsow saves of one user only. Its user is in
 // image.lua's guard block, once in context.bin (with image.lua's checksums of it) and in hosts.ini

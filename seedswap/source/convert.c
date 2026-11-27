@@ -125,7 +125,8 @@ static int library_index(const Library *L, uint64_t program_id) {
     char id[24];
     snprintf(id, sizeof(id), "%016llx", (unsigned long long)program_id);
     for (int i = 0; i < L->count; i++)
-        if (!L->games[i].builtin && !L->games[i].unknown && !strcasecmp(L->games[i].id, id)) return i;
+        if (!L->games[i].builtin && !L->games[i].unknown && !L->games[i].save_only &&
+            !strcasecmp(L->games[i].id, id)) return i;
     return -1;
 }
 
@@ -512,7 +513,8 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
         }
         append(res->fixes, sizeof(res->fixes), "; ", line);
     }
-    if (!stage_npdm(host, host_n, x.game_npdm, x.game_npdm_size, &npdm, err, errn)) goto done;
+    if (!stage_npdm(host, host_n, x.game_npdm, x.game_npdm_size, true, old && old->switch2_edition,
+                    &npdm, err, errn)) goto done;
     if (!stage_image(&x, npdm, host_n, &image, &unpadded, err, errn)) goto done;
     PolicyLine pol[12];
     const Host *ph = old && old->host >= 0 ? lib_game_host(L, old) : lib_host(L);

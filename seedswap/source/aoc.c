@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 #include "aoc.h"
 
 #include <stdio.h>
@@ -19,7 +19,10 @@ static const char *CALLED[AOC_CALLEES] = {
     "_ZN2nn2fs14MountRomOnFileEPKcNS0_10FileHandleEPvm",
     "_ZN2nn2fs28QueryMountRomOnFileCacheSizeEPmNS0_10FileHandleE",
 };
-static const char *MOUNT_ROM = "_ZN2nn2fs8MountRomEPKcPvm";
+static const char *MOUNT_ROM[] = {
+    "_ZN2nn2fs8MountRomEPKc",       // common Switch 1 overload: MountRom(name)
+    "_ZN2nn2fs8MountRomEPKcPvm",    // explicit memory-backed overload
+};
 static const char *NAMES[AOC_TARGETS] = {"CountAddOnContent", "ListAddOnContent", "QueryMountAddOnContentCacheSize",
                                          "MountAddOnContent"};
 
@@ -180,7 +183,7 @@ bool aoc_main_uses(const NsoImage *main) {
     return false;
 }
 
-bool aoc_locate(const NsoImage *sdk, const NsoImage *main, AocSites *out, char *err, size_t errn) {
+static bool aoc_locate_internal(const NsoImage *sdk, const NsoImage *main, AocSites *out, const char *mount_name_override, char *err, size_t errn) {
     memset(out, 0, sizeof(*out));
     if (nso_is32(sdk) || nso_is32(main)) {
         snprintf(err, errn, "Add-on content is only built into 64-bit games so far.");
@@ -216,32 +219,71 @@ bool aoc_locate(const NsoImage *sdk, const NsoImage *main, AocSites *out, char *
         }
         out->callee[k] = (uint32_t)at;
     }
-    long stub = plt_stub(main, &ms, MOUNT_ROM);
-    if (stub < 0) {
-        snprintf(err, errn, "The game does not mount its RomFS the usual way (no nn::fs::MountRom call).");
-        return false;
-    }
-    int found = 0;
-    for (uint32_t at = 0; at + 4 <= main->size[0]; at += 4) {
-        uint32_t w = rd32(main->image + at);
-        if (w >> 26 != 0x25 || branch_target(w, at) != stub) continue;
-        char name[32];
-        if (!string_argument(main, at, name, sizeof(name))) {
-            snprintf(err, errn, "The game's RomFS mount at main+0x%x does not form its name the expected way.", at);
+    if (mount_name_override && mount_name_override[0]) {
+        size_t n = strlen(mount_name_override);
+        if (n >= sizeof(out->mount_name)) {
+            snprintf(err, errn, "The supplied RomFS mount name is too long.");
             return false;
         }
-        if (found && strcmp(name, out->mount_name)) {
-            snprintf(err, errn, "The game mounts its RomFS under two names (%s, %s).", out->mount_name, name);
+        for (size_t i = 0; i < n; i++) {
+            char c = mount_name_override[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+                snprintf(err, errn, "The supplied RomFS mount name contains an invalid character.");
+                return false;
+            }
+        }
+        snprintf(out->mount_name, sizeof(out->mount_name), "%s", mount_name_override);
+    } else {
+        int found = 0;
+        /* Switch 1 SDKs commonly expose MountRom(const *), while some
+         * versions expose MountRom(const *, void *, size_t). Prefer the
+         * one-argument overload, then fall back to the memory-backed overload. */
+        for (size_t variant = 0; variant < sizeof(MOUNT_ROM) / sizeof(MOUNT_ROM[0]) && !found; variant++) {
+            long stub = plt_stub(main, &ms, MOUNT_ROM[variant]);
+            if (stub < 0) continue;
+            char candidate[32] = {0};
+            int candidate_found = 0;
+            bool candidate_ok = true;
+            for (uint32_t at = 0; at + 4 <= main->size[0]; at += 4) {
+                uint32_t w = rd32(main->image + at);
+                if (w >> 26 != 0x25 || branch_target(w, at) != stub) continue;
+                char name[32];
+                if (!string_argument(main, at, name, sizeof(name))) {
+                    candidate_ok = false;
+                    break;
+                }
+                if (candidate_found && strcmp(name, candidate)) {
+                    candidate_ok = false;
+                    break;
+                }
+                snprintf(candidate, sizeof(candidate), "%s", name);
+                candidate_found++;
+            }
+            if (candidate_ok && candidate_found) {
+                snprintf(out->mount_name, sizeof(out->mount_name), "%s", candidate);
+                found = candidate_found;
+            }
+        }
+        if (!found) {
+            snprintf(err, errn, "The game does not call a supported nn::fs::MountRom overload with a discoverable mount name.");
             return false;
         }
-        snprintf(out->mount_name, sizeof(out->mount_name), "%s", name);
-        found++;
-    }
-    if (!found) {
-        snprintf(err, errn, "The game never calls nn::fs::MountRom.");
-        return false;
     }
     return true;
+}
+
+bool aoc_locate(const NsoImage *sdk, const NsoImage *main, AocSites *out, char *err, size_t errn) {
+    return aoc_locate_internal(sdk, main, out, NULL, err, errn);
+}
+
+bool aoc_locate_with_mount_name(const NsoImage *sdk, const NsoImage *main, AocSites *out,
+                                const char *mount_name, char *err, size_t errn) {
+    if (!mount_name || !mount_name[0]) {
+        snprintf(err, errn, "An explicit RomFS mount name is required.");
+        return false;
+    }
+    return aoc_locate_internal(sdk, main, out, mount_name, err, errn);
 }
 
 // ---- the bodies
@@ -815,8 +857,9 @@ long romfs_count_files(RomfsReadFn read, void *user, const uint8_t header[0x50])
     return n;
 }
 
-bool romfs_plan(RomfsReadFn read, void *user, const uint8_t header[0x50], uint64_t append_at, const char *directory,
-                const RomfsNewFile *files, int count, RomfsPlan *out, char *err, size_t errn) {
+static bool romfs_plan_impl(RomfsReadFn read, void *user, const uint8_t header[0x50], uint64_t append_at,
+                            const char *directory, const RomfsNewFile *files, int count, bool stream_data,
+                            RomfsPlan *out, char *err, size_t errn) {
     memset(out, 0, sizeof(*out));
     Tables t;
     if (count < 1 || count > AOC_MAX_ADD_ONS || !tables_read(read, user, header, &t)) {
@@ -852,14 +895,28 @@ bool romfs_plan(RomfsReadFn read, void *user, const uint8_t header[0x50], uint64
             records[i] = (uint32_t)file_meta;
             file_meta += align_up(FILE_FIXED + strlen(files[i].name), 4);
         }
-        uint64_t total = files_end + t.h[2] + dir_meta + t.h[6] + file_meta;
+        uint64_t table_size = t.h[2] + dir_meta + t.h[6] + file_meta;
+        uint64_t total = (stream_data ? 0 : files_end) + table_size;
+        if (total > SIZE_MAX) {
+            snprintf(err, errn, "The RomFS table allocation is too large for this system.");
+            goto done;
+        }
         uint8_t *buf = calloc(1, (size_t)total);
         if (!buf) {
             snprintf(err, errn, "Not enough memory for the new RomFS tables.");
             goto done;
         }
-        for (int i = 0; i < count; i++) memcpy(buf + (out->file_offset[i] - append_at), files[i].data, files[i].size);
-        uint8_t *dh = buf + files_end, *dm = dh + t.h[2], *fh = dm + dir_meta, *fm = fh + t.h[6];
+        if (!stream_data) {
+            for (int i = 0; i < count; i++) {
+                if (files[i].size && !files[i].data) {
+                    free(buf);
+                    snprintf(err, errn, "A RomFS file payload is missing.");
+                    goto done;
+                }
+                memcpy(buf + (out->file_offset[i] - append_at), files[i].data, files[i].size);
+            }
+        }
+        uint8_t *dh = buf + (stream_data ? 0 : files_end), *dm = dh + t.h[2], *fh = dm + dir_meta, *fm = fh + t.h[6];
         memcpy(dh, t.dir_hash, (size_t)t.h[2]);
         memcpy(dm, t.dir_meta, (size_t)t.h[4]);
         memcpy(fh, t.file_hash, (size_t)t.h[6]);
@@ -898,13 +955,25 @@ bool romfs_plan(RomfsReadFn read, void *user, const uint8_t header[0x50], uint64
         out->append_at = append_at;
         out->tables_at = at;
         out->tail = buf;
-        out->tail_size = (size_t)total;
-        out->new_size = append_at + total;
+        out->tail_size = (size_t)(stream_data ? table_size : total);
+        out->new_size = at + table_size;
         ok = true;
     }
 done:
     tables_free(&t);
     return ok;
+}
+
+bool romfs_plan(RomfsReadFn read, void *user, const uint8_t header[0x50], uint64_t append_at,
+                const char *directory, const RomfsNewFile *files, int count, RomfsPlan *out,
+                char *err, size_t errn) {
+    return romfs_plan_impl(read, user, header, append_at, directory, files, count, false, out, err, errn);
+}
+
+bool romfs_plan_stream(RomfsReadFn read, void *user, const uint8_t header[0x50], uint64_t append_at,
+                       const char *directory, const RomfsNewFile *files, int count, RomfsPlan *out,
+                       char *err, size_t errn) {
+    return romfs_plan_impl(read, user, header, append_at, directory, files, count, true, out, err, errn);
 }
 
 void romfs_plan_free(RomfsPlan *p) {

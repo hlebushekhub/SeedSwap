@@ -42,10 +42,11 @@ StageFile *stage_file(StageExefs *x, const char *name);
 
 // Seedsow's signed NPDM, whatever process fields an image copied into it.
 bool host_npdm_valid(const uint8_t *npdm, size_t n);
-// main.npdm for the game: the host's (Seedsow's, or any NPDM whose ACID Nintendo signed) with the game's
-// process fields. *out is malloc'd (host_size bytes).
-bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size_t game_size, uint8_t **out, char *err,
-                size_t errn);
+// main.npdm for the game: the already-validated host with the game's process fields. The target's
+// original ACID is not transplanted; Switch 2 target signatures are checked when the public modulus is
+// available, otherwise the target must be the user's own dump. *out is malloc'd (host_size bytes).
+bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size_t game_size, bool host_verified,
+                bool switch2_edition, uint8_t **out, char *err, size_t errn);
 // The ExeFS image: the modules and main.npdm sorted by name, padded with zeros to stage_image_size(unpadded):
 // 32 MiB, or for larger code its size rounded to 1 MiB plus STAGE_EXEFS_ROOM.
 size_t stage_image_size(size_t unpadded);
@@ -58,7 +59,7 @@ typedef struct {
     char text[320];
 } PolicyLine;
 // device_save: 0 = main does not mount device save data, 1 = it does, 2 = a fix redirects it.
-// host_name: for the sentences ("Seedsow Lullaby").
+// host_name: for the sentences ("Seedsow Lullaby Demo").
 int stage_policy(const uint8_t *game, size_t game_size, const uint8_t *host, size_t host_size, int device_save,
                  const char *host_name, PolicyLine *out, int max);
 

@@ -192,6 +192,131 @@ bool rsa2048_pss_sha256_verify_digest(const uint8_t modulus[256], const uint8_t 
     return !memcmp(check, h, 32);
 }
 
+// RSA-3072 public operation: 96 limbs of 32 bits, little-endian, Montgomery multiplication.
+#define LIMBS3072 96
+typedef struct { uint32_t v[LIMBS3072]; } Big3072;
+
+static void big3072_from_be(Big3072 *x, const uint8_t b[384]) {
+    for (int i = 0; i < LIMBS3072; i++) {
+        const uint8_t *p = b + 384 - 4 * (i + 1);
+        x->v[i] = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+    }
+}
+
+static void big3072_to_be(const Big3072 *x, uint8_t b[384]) {
+    for (int i = 0; i < LIMBS3072; i++) {
+        uint8_t *p = b + 384 - 4 * (i + 1);
+        p[0] = (uint8_t)(x->v[i] >> 24);
+        p[1] = (uint8_t)(x->v[i] >> 16);
+        p[2] = (uint8_t)(x->v[i] >> 8);
+        p[3] = (uint8_t)x->v[i];
+    }
+}
+
+static int big3072_cmp(const Big3072 *a, const Big3072 *b) {
+    for (int i = LIMBS3072 - 1; i >= 0; i--)
+        if (a->v[i] != b->v[i]) return a->v[i] < b->v[i] ? -1 : 1;
+    return 0;
+}
+
+static void big3072_sub(uint32_t *a, const uint32_t *b) {
+    uint64_t borrow = 0;
+    for (int i = 0; i < LIMBS3072; i++) {
+        uint64_t d = (uint64_t)a[i] - b[i] - borrow;
+        a[i] = (uint32_t)d;
+        borrow = (d >> 63) & 1;
+    }
+}
+
+static void mont_mul3072(Big3072 *r, const Big3072 *a, const Big3072 *b, const Big3072 *n, uint32_t n0inv) {
+    uint32_t t[LIMBS3072 + 2] = {0};
+    for (int i = 0; i < LIMBS3072; i++) {
+        uint64_t c = 0;
+        for (int j = 0; j < LIMBS3072; j++) {
+            uint64_t x = (uint64_t)t[j] + (uint64_t)a->v[j] * b->v[i] + c;
+            t[j] = (uint32_t)x;
+            c = x >> 32;
+        }
+        uint64_t x = (uint64_t)t[LIMBS3072] + c;
+        t[LIMBS3072] = (uint32_t)x;
+        t[LIMBS3072 + 1] = (uint32_t)(x >> 32);
+        uint32_t m = t[0] * n0inv;
+        x = (uint64_t)t[0] + (uint64_t)m * n->v[0];
+        c = x >> 32;
+        for (int j = 1; j < LIMBS3072; j++) {
+            x = (uint64_t)t[j] + (uint64_t)m * n->v[j] + c;
+            t[j - 1] = (uint32_t)x;
+            c = x >> 32;
+        }
+        x = (uint64_t)t[LIMBS3072] + c;
+        t[LIMBS3072 - 1] = (uint32_t)x;
+        t[LIMBS3072] = t[LIMBS3072 + 1] + (uint32_t)(x >> 32);
+        t[LIMBS3072 + 1] = 0;
+    }
+    Big3072 out;
+    memcpy(out.v, t, sizeof(out.v));
+    if (t[LIMBS3072] || big3072_cmp(&out, n) >= 0) big3072_sub(out.v, n->v);
+    *r = out;
+}
+
+// m = s^65537 mod n
+static bool rsa3072_public(const uint8_t modulus[384], const uint8_t signature[384], uint8_t out[384]) {
+    Big3072 n, s, r2, one = {{0}}, a, sm;
+    big3072_from_be(&n, modulus);
+    big3072_from_be(&s, signature);
+    if (!(n.v[0] & 1) || !n.v[LIMBS3072 - 1] || big3072_cmp(&s, &n) >= 0) return false;
+    uint32_t inv = n.v[0];
+    for (int i = 0; i < 5; i++) inv *= 2 - n.v[0] * inv;
+    uint32_t n0inv = (uint32_t)0 - inv;
+    memset(&r2, 0, sizeof(r2));
+    r2.v[0] = 1;
+    for (int k = 0; k < 2 * 32 * LIMBS3072; k++) {
+        uint32_t carry = r2.v[LIMBS3072 - 1] >> 31;
+        for (int i = LIMBS3072 - 1; i > 0; i--) r2.v[i] = r2.v[i] << 1 | r2.v[i - 1] >> 31;
+        r2.v[0] <<= 1;
+        if (carry || big3072_cmp(&r2, &n) >= 0) big3072_sub(r2.v, n.v);
+    }
+    mont_mul3072(&sm, &s, &r2, &n, n0inv);
+    a = sm;
+    for (int i = 0; i < 16; i++) mont_mul3072(&a, &a, &a, &n, n0inv);
+    mont_mul3072(&a, &a, &sm, &n, n0inv);
+    one.v[0] = 1;
+    mont_mul3072(&a, &a, &one, &n, n0inv);
+    big3072_to_be(&a, out);
+    return true;
+}
+
+bool rsa3072_pss_sha256_verify(const uint8_t modulus[384], const uint8_t signature[384], const uint8_t *msg, size_t n) {
+    uint8_t mhash[32];
+    sha256(msg, n, mhash);
+    return rsa3072_pss_sha256_verify_digest(modulus, signature, mhash);
+}
+
+bool rsa3072_pss_sha256_verify_digest(const uint8_t modulus[384], const uint8_t signature[384], const uint8_t mhash[32]) {
+    uint8_t em[384];
+    if (!rsa3072_public(modulus, signature, em)) return false;
+    // emBits = 3071: one leading zero bit, then maskedDB (351 bytes), H (32 bytes), 0xBC.
+    if (em[383] != 0xbc || (em[0] & 0x80)) return false;
+    const uint8_t *h = em + 351;
+    uint8_t db[351];
+    memcpy(db, em, sizeof(db));
+    mgf1_sha256(h, 32, db, sizeof(db));
+    db[0] &= 0x7f;
+    size_t i = 0;
+    while (i < sizeof(db) && !db[i]) i++;
+    if (i == sizeof(db) || db[i] != 1) return false;
+    const uint8_t *salt = db + i + 1;
+    size_t salt_len = sizeof(db) - i - 1;
+    uint8_t check[32];
+    static const uint8_t zero[8] = {0};
+    Sha256 ctx;
+    sha256_init(&ctx);
+    sha256_update(&ctx, zero, 8);
+    sha256_update(&ctx, mhash, 32);
+    sha256_update(&ctx, salt, salt_len);
+    sha256_final(&ctx, check);
+    return !memcmp(check, h, 32);
+}
 bool nca_header_signed(const uint8_t *header) {
     unsigned gen = header[0x221];
     if (gen >= 2) return false;

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 #include "dlc_game.h"
 
 #include <stdio.h>
@@ -100,7 +100,7 @@ static bool load_entry(VfsFile *f, const Image *x, const char *name, uint8_t **d
     return false;
 }
 
-static bool patch_image(const char *src, const char *part, const int *indices, int count, uint8_t digest[32],
+static bool patch_image(const char *src, const char *part, const int *indices, int count, const char *mount_name, uint8_t digest[32],
                         DlcResult *res, ProgressFn cb, float from, float to, char *err, size_t errn) {
     bool ok = false;
     Image *x = calloc(1, sizeof(Image));
@@ -119,16 +119,19 @@ static bool patch_image(const char *src, const char *part, const int *indices, i
         snprintf(err, errn, "%s is not a game image SeedSwap can read (no main or sdk).", src);
         goto out;
     }
-    if (cb) cb(from + 0.1f * (to - from), "Reading the game's code…");
+    if (cb) cb(from + 0.1f * (to - from), "Reading the game's codeвЂ¦");
     if (nso_load(main_file, main_size, &main_nso, why, sizeof(why)) || nso_load(sdk_file, sdk_size, &sdk_nso, why, sizeof(why))) {
         snprintf(err, errn, "The game's code could not be loaded: %s", why);
         goto out;
     }
     AocSites s;
-    if (!aoc_locate(&sdk_nso, &main_nso, &s, err, errn)) goto out;
+    bool located = mount_name && mount_name[0]
+        ? aoc_locate_with_mount_name(&sdk_nso, &main_nso, &s, mount_name, err, errn)
+        : aoc_locate(&sdk_nso, &main_nso, &s, err, errn);
+    if (!located) goto out;
     int changed = aoc_apply(&sdk_nso, &s, indices, count, err, errn);
     if (changed < 0) goto out;
-    if (cb) cb(from + 0.3f * (to - from), "Checking the new code in the interpreter…");
+    if (cb) cb(from + 0.3f * (to - from), "Checking the new code in the interpreterвЂ¦");
     if (!aoc_check(&sdk_nso, &s, indices, count, why, sizeof(why))) {
         snprintf(err, errn, "The new sdk code does not behave as intended: %s Nothing was changed.", why);
         goto out;
@@ -178,7 +181,7 @@ static bool patch_image(const char *src, const char *part, const int *indices, i
         w = vfs_write(o, at, buf, n) == 0;
         sha256_update(&ctx, buf, n);
         at += (int64_t)n;
-        if (cb) cb(from + (0.4f + 0.3f * (float)at / (float)x->size) * (to - from), "Writing the new game image…");
+        if (cb) cb(from + (0.4f + 0.3f * (float)at / (float)x->size) * (to - from), "Writing the new game imageвЂ¦");
     }
     w = w && vfs_flush(o) == 0;
     vfs_close(o);
@@ -196,7 +199,7 @@ static bool patch_image(const char *src, const char *part, const int *indices, i
             rb = read_at(r, p, buf, n);
             sha256_update(&ctx, buf, n);
             p += (int64_t)n;
-            if (cb) cb(from + (0.7f + 0.3f * (float)p / (float)x->size) * (to - from), "Reading it back…");
+            if (cb) cb(from + (0.7f + 0.3f * (float)p / (float)x->size) * (to - from), "Reading it backвЂ¦");
         }
         sha256_final(&ctx, back);
         if (r) vfs_close(r);
@@ -313,7 +316,7 @@ bool dlc_add(const char *nsp_path, const char *keys_path, const char *folder, co
     uint8_t old_header[0x50], base_header[0x50];
 
     // 1. the dump
-    if (cb) cb(0.01f, "Reading the add-on content…");
+    if (cb) cb(0.01f, "Reading the add-on contentвЂ¦");
     keys = read_text(VFS_SD, keys_path, 256 * 1024);
     if (!keys) { snprintf(err, errn, "The keys file %s could not be read.", keys_path); goto out; }
     VfsFile *nf = vfs_open(VFS_SD, nsp_path, false);
@@ -348,6 +351,8 @@ bool dlc_add(const char *nsp_path, const char *keys_path, const char *folder, co
     ini = read_text(VFS_SD, ini_path, 16384);
     if (!ini) ini = strdup("");
     char list[200] = "", base_hex[200] = "", signed_list[200] = "";
+    char mount_name[32] = "";
+    ini_get(ini, "aoc_mount", mount_name, sizeof(mount_name));
     ini_get(ini, "dlc", list, sizeof(list));
     bool signed_known = ini_get(ini, "dlc_signed", signed_list, sizeof(signed_list));
     uint64_t ids[AOC_MAX_ADD_ONS];
@@ -392,7 +397,7 @@ bool dlc_add(const char *nsp_path, const char *keys_path, const char *folder, co
     }
     // a dump that is not an original: refused when it lacks what the game's original packs hold
     {
-        if (cb) cb(0.03f, "Checking that the dump is an original…");
+        if (cb) cb(0.03f, "Checking that the dump is an originalвЂ¦");
         char msg[sizeof(out->warning)];
         DlcVerdict v = judge_new(&pkg, out->name, built, nbuilt, siblings, nsiblings, nsp_path, keys, msg, sizeof(msg));
         if (v == DLC_REFUSE) {
@@ -436,15 +441,15 @@ bool dlc_add(const char *nsp_path, const char *keys_path, const char *folder, co
 
     // 4. the code images, written beside the old ones and read back
     uint8_t digest[32], digest_nc[32];
-    if (!patch_image(exefs, part, indices, count, digest, out, cb, 0.05f, 0.45f, err, errn)) goto out;
+    if (!patch_image(exefs, part, indices, count, mount_name, digest, out, cb, 0.05f, 0.45f, err, errn)) goto out;
     bool have_nocompat = exists(nocompat, NULL);
-    if (have_nocompat && !patch_image(nocompat, nocompat_part, indices, count, digest_nc, out, cb, 0.45f, 0.8f, err, errn)) {
+    if (have_nocompat && !patch_image(nocompat, nocompat_part, indices, count, mount_name, digest_nc, out, cb, 0.45f, 0.8f, err, errn)) {
         vfs_delete(VFS_SD, part);
         goto out;
     }
 
     // 5. romfs.bin: the tail, then the header; both read back
-    if (cb) cb(0.82f, "Appending the add-on content to romfs.bin…");
+    if (cb) cb(0.82f, "Appending the add-on content to romfs.binвЂ¦");
     {
         uint8_t want[32], got[32], head[0x50];
         bool w = vfs_write(rf, romfs_size, plan.tail, plan.tail_size) == 0 && vfs_flush(rf) == 0;
@@ -456,7 +461,7 @@ bool dlc_add(const char *nsp_path, const char *keys_path, const char *folder, co
                      "is unchanged.");
             goto undo;
         }
-        if (cb) cb(0.9f, "Pointing romfs.bin at the new file tables…");
+        if (cb) cb(0.9f, "Pointing romfs.bin at the new file tablesвЂ¦");
         header_written = true;
         w = vfs_write(rf, 8, plan.new_header + 8, 0x48) == 0 && vfs_flush(rf) == 0 && read_at(rf, 0, head, 0x50) &&
             !memcmp(head, plan.new_header, 0x50);
@@ -480,7 +485,7 @@ bool dlc_add(const char *nsp_path, const char *keys_path, const char *folder, co
     }
 
     // 6. swap the images in; keep the ones without DLC the first time
-    if (cb) cb(0.95f, "Putting the new game image in place…");
+    if (cb) cb(0.95f, "Putting the new game image in placeвЂ¦");
     {
         char old_key[17] = "", new_key[17] = "";
         compat_image_key(exefs, old_key);

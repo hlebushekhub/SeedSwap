@@ -7,7 +7,7 @@
 #include <string.h>
 
 #define CONFIG SS_ROOT "/config.ini"
-#define LOADER_LUA "/kaihen/s2_ml.lua"   // the loader; its PROTECTED_USERS are users it never lets games near
+#define LOADER_LUA "/kaihen-seedsow/s2_ml.lua"   // the loader; its PROTECTED_USERS are users it never lets games near
 
 // The system cannot say which user has the exploit save: under kaiHEN the account service's "preselected"
 // and "last opened" users are whoever last started a game, usually the play user. So the users to keep

@@ -30,11 +30,13 @@
 #define C_DARK HEX(0x111522)
 
 enum { TAB_LIBRARY, TAB_CONVERT, TAB_SAVES, TAB_LOG, TAB_COUNT };
+enum { SORT_PLATFORM, SORT_NAME, SORT_SIZE, SORT_SIZE_SMALLER, SORT_COUNT };
 static const char *TAB_NAMES[TAB_COUNT] = {"Library", "Convert", "Saves", "Log"};
-typedef enum { DLG_NONE, DLG_CONFIRM, DLG_MESSAGE, DLG_PROGRESS, DLG_CHOOSE, DLG_USERS, DLG_HOSTS } DlgKind;
+typedef enum { DLG_NONE, DLG_CONFIRM, DLG_MESSAGE, DLG_PROGRESS, DLG_CHOOSE, DLG_USERS, DLG_HOSTS, DLG_GAME_MENU, DLG_SAVE_GAMES } DlgKind;
 typedef enum {
     ACT_NONE, ACT_SWITCH, ACT_BACKUP, ACT_RESTORE, ACT_COMPAT, ACT_COMPAT_REVERT, ACT_DLC_ADD, ACT_DLC_REMOVE, ACT_CONVERT,
-    ACT_DELETE_DUMPS, ACT_SET_USER, ACT_ADD_HOST, ACT_MOVE
+    ACT_DELETE_DUMPS, ACT_SET_USER, ACT_ADD_HOST, ACT_MOVE, ACT_DELETE_GAME, ACT_DELETE_SAVES, ACT_REMOVE_HOST,
+    ACT_NUP_INSTALL, ACT_UNLOAD_HOST
 } Action;
 
 typedef struct { bool app; int i; } HostRow;   // a row of the host list: a host, or an installed game
@@ -51,12 +53,20 @@ static struct {
     NspInfo nsps[MAX_NSPS];
     int nsp_count;
     int tab, sel[TAB_COUNT], scroll[TAB_COUNT];
+    int library_sort;
     DlgKind dlg;
     Action act;
     int act_arg;
     char act_path[256];  // the dump an action works on
     char dlg_title[128], dlg_body[1400];
     Color dlg_color;
+    Action menu_actions[4];
+    char menu_labels[4][72], menu_note[220];
+    int menu_count, menu_sel, menu_game;
+    bool delete_game_has_saves, delete_game_save;
+    bool delete_host_has_saves, delete_host_saves;
+    bool delete_saves_from_tab;
+    int save_game_rows[MAX_GAMES], save_game_count, save_game_sel, save_game_top;
     float prog;
     char prog_text[200];
     uint64_t prog_last;
@@ -67,15 +77,16 @@ static struct {
     bool compat_auto_run;  // the running ACT_COMPAT was started by SeedSwap, not by a button
     ConvertPlan plan;      // the dumps being converted
     int plan_prog, choose_sel;
-    bool allow_older;      // the user confirmed converting an older version
+    bool allow_older;      // the user confirmed converting/installing an older version
+    bool nup_older;
     char del_paths[2][320];  // the dumps a finished conversion offers to delete
     int64_t del_bytes;
     UserRow users[USERS_MAX];  // the play-user list (users.h)
     int user_count, user_sel;
     // the host list (-): the hosts, then the installed games that could become one
-    HostRow host_rows[HOSTS_MAX + 64];
+    HostRow host_rows[HOSTS_MAX + INSTALLED_APPS_MAX];
     int host_row_count, host_sel, host_top;
-    AppEntry apps[64];         // installed games that could become a host
+    AppEntry apps[INSTALLED_APPS_MAX];  // all installed games that could become a host
     int app_count;
 } U;
 
@@ -146,6 +157,7 @@ static void game_icon(const Game *g, Rect r, bool big) {
 }
 
 static void status_style(const Game *g, const char **label, Color *c) {
+    if (g->save_only) { *label = "Save only"; *c = C_INFO; return; }
     if (g->builtin) { *label = "Host game"; *c = C_ACCENT; return; }
     if (g->unknown) { *label = "Unrecognised"; *c = C_WARN; return; }
     const char *s = g->status;
@@ -225,12 +237,92 @@ static int find_game(const char *id) {
     return -1;
 }
 
+static int current_donor_row(void) {
+    for (int i = 0; i < U.lib.count; i++)
+        if (U.lib.games[i].pinned_donor && U.lib.games[i].host == U.lib.host) return i;
+    return -1;
+}
+
+static int game_platform_rank(const Game *g) {
+    uint64_t id = g->title_id;
+    if ((!id || g->builtin) && g->host >= 0 && g->host < U.lib.hs.count) id = U.lib.hs.list[g->host].id;
+    if (g->switch2_edition || (id >> 56) == 0x04) return 0;
+    if ((id >> 56) == 0x01) return 1;
+    return 2;
+}
+
+static const char *game_platform_label(const Game *g) {
+    int rank = game_platform_rank(g);
+    return rank == 0 ? "Switch 2" : rank == 1 ? "Switch 1" : "Unknown platform";
+}
+
+static bool game_is_donor(const Game *g) {
+    if (g->builtin) return true;  // includes the required Seedsow Switch 1 base donor
+    return !strncmp(g->id, HOST_ID_PREFIX, sizeof(HOST_ID_PREFIX) - 1);
+}
+
+static int64_t game_total_size(const Game *g) {
+    if (g->romfs_size < 0 || g->exefs_size < 0) return -1;
+    return g->romfs_size + g->exefs_size;
+}
+
+static int cmp_library_games(const void *a, const void *b) {
+    const Game *x = a, *y = b;
+
+    // Both preferred donors are pinned above the library, always Switch 2 then Switch 1.
+    if (x->pinned_donor != y->pinned_donor) return x->pinned_donor ? -1 : 1;
+    if (x->pinned_donor && y->pinned_donor) {
+        int px = game_platform_rank(x), py = game_platform_rank(y);
+        if (px != py) return px - py;
+    }
+
+    bool xd = game_is_donor(x), yd = game_is_donor(y);
+    if (xd != yd) return xd ? 1 : -1;
+    if (xd) {
+        int px = game_platform_rank(x), py = game_platform_rank(y);
+        if (px != py) return px - py;  // remaining donors: Switch 2, then Switch 1
+    }
+
+    if (U.library_sort == SORT_PLATFORM) {
+        int px = game_platform_rank(x), py = game_platform_rank(y);
+        if (px != py) return px - py;
+    } else if (U.library_sort == SORT_SIZE || U.library_sort == SORT_SIZE_SMALLER) {
+        int64_t sx = game_total_size(x), sy = game_total_size(y);
+        if (sx < 0 && sy >= 0) return 1;
+        if (sx >= 0 && sy < 0) return -1;
+        if (sx >= 0 && sy >= 0 && sx != sy)
+            return U.library_sort == SORT_SIZE ? (sx > sy ? -1 : 1) : (sx < sy ? -1 : 1);
+    }
+
+    int c = strcmp(x->name, y->name);
+    return c ? c : strcmp(x->id, y->id);
+}
+
+static void sort_library(void) {
+    if (U.lib.count > 1) qsort(U.lib.games, (size_t)U.lib.count, sizeof(Game), cmp_library_games);
+}
+
+static void set_library_sort(int mode) {
+    if (mode == U.library_sort) return;
+    char keep[24] = {0};
+    if (U.lib.count && U.sel[TAB_LIBRARY] >= 0 && U.sel[TAB_LIBRARY] < U.lib.count)
+        snprintf(keep, sizeof(keep), "%s", U.lib.games[U.sel[TAB_LIBRARY]].id);
+    U.library_sort = mode;
+    sort_library();
+    int i = keep[0] ? find_game(keep) : -1;
+    U.sel[TAB_LIBRARY] = i >= 0 ? i : (U.lib.count ? 0 : 0);
+    ensure_visible(TAB_LIBRARY, U.lib.count, LIST_H / 92);
+}
+
 static void reload(void) {
     char keep[24] = {0};
-    if (U.lib.count) snprintf(keep, sizeof(keep), "%s", U.lib.games[U.sel[TAB_LIBRARY]].id);
+    if (U.lib.count && U.sel[TAB_LIBRARY] >= 0 && U.sel[TAB_LIBRARY] < U.lib.count)
+        snprintf(keep, sizeof(keep), "%s", U.lib.games[U.sel[TAB_LIBRARY]].id);
     lib_load(&U.lib);
+    sort_library();
     int i = keep[0] ? find_game(keep) : -1;
-    U.sel[TAB_LIBRARY] = i >= 0 ? i : (lib_active(&U.lib) >= 0 ? lib_active(&U.lib) : 0);
+    int donor = current_donor_row();
+    U.sel[TAB_LIBRARY] = i >= 0 ? i : donor >= 0 ? donor : (lib_active(&U.lib) >= 0 ? lib_active(&U.lib) : 0);
     U.nsp_count = nsp_scan(U.nsps, MAX_NSPS);
     static const char *KEYS[] = {"/switch/prod.keys", SS_ROOT "/prod.keys"};
     U.keys_path[0] = 0;
@@ -270,6 +362,7 @@ static void open_hosts(void);
 
 void ui_init(void) {
     memset(&U, 0, sizeof(U));
+    U.library_sort = SORT_PLATFORM;
     reload();
     U.auto_compat = true;
     if (!U.lib.play_user_set) {   // first start (or the play user is gone): ask who plays
@@ -301,14 +394,35 @@ static int user_pitch(void) { return U.user_count > 5 ? 50 : 58; }  // up to 8 u
 // ---- hosts (-): the hosts, then every installed game that could become one
 #define HOST_ROWS 6
 
+static const char *host_platform_label(uint64_t id) {
+    uint8_t family = (uint8_t)(id >> 56);
+    if (family == 0x04) return "Switch 2 native";
+    if (family == 0x01) return "Switch 1";
+    return "Platform unknown";
+}
+
 // what a host holds, for its row
+static int ui_host_saved_slots(const Library *L, int host_index) {
+    if (!L || host_index < 0 || host_index >= L->hs.count) return 0;
+    char id[24];
+    const Host *h = &L->hs.list[host_index];
+    if (h->id == SEEDSOW_TITLE) snprintf(id, sizeof(id), "%s", SEEDSOW_ID);
+    else snprintf(id, sizeof(id), HOST_ID_PREFIX "%s", h->hex);
+    for (int i = 0; i < L->count; i++)
+        if (!strcmp(L->games[i].id, id)) return L->games[i].save_slots;
+    return 0;
+}
+
 static void host_line(int i, char *out, size_t n) {
     const Library *L = &U.lib;
     const Host *h = &L->hs.list[i];
     const char *game = "Itself";
     for (int k = 0; k < L->count; k++)
         if (!L->games[k].builtin && L->games[k].host == i) game = L->games[k].name;
-    snprintf(out, n, "%s%s%s", game,
+    int platform = (h->id >> 56) == 0x04 ? 0 : (h->id >> 56) == 0x01 ? 1 : -1;
+    bool preferred = platform >= 0 && L->preferred_host[platform] == i;
+    snprintf(out, n, "%s  \xe2\x80\xa2  %s%s%s%s", host_platform_label(h->id), game,
+             preferred ? "  \xe2\x80\xa2  ACTIVE DONOR" : "",
              !lib_host_served(L, h) ? "  \xe2\x80\xa2  restart and run the launcher first"
              : h->id != SEEDSOW_TITLE && !h->npdm ? "  \xe2\x80\xa2  start it once first" : "",
              L->play_user_set && !h->user_save ? "  \xe2\x80\xa2  no save for the play user yet" : "");
@@ -321,6 +435,8 @@ static void draw_dialog(void) {
     int body_h = U.dlg == DLG_PROGRESS ? 96 : U.dlg == DLG_CHOOSE ? 58 * U.plan.count + 40
                : U.dlg == DLG_USERS ? user_pitch() * U.user_count + 40 + 66
                : U.dlg == DLG_HOSTS ? 58 * (U.host_row_count < HOST_ROWS ? U.host_row_count : HOST_ROWS) + 40
+               : U.dlg == DLG_SAVE_GAMES ? 58 * (U.save_game_count < HOST_ROWS ? U.save_game_count : HOST_ROWS) + 40
+                : U.dlg == DLG_GAME_MENU ? 54 * U.menu_count + (U.menu_note[0] ? text_h(FONT_SMALL, w - pad * 2, U.menu_note) + 28 : 28)
                : text_h(FONT_BODY, w - pad * 2, U.dlg_body);
     if (body_h > 400 && U.dlg != DLG_USERS) body_h = 400;
     int h = pad + 44 + body_h + (U.dlg == DLG_PROGRESS ? 24 : 86);
@@ -366,7 +482,7 @@ static void draw_dialog(void) {
     }
     if (U.dlg == DLG_HOSTS) {
         const Library *L = &U.lib;
-        gfx_text(FONT_SMALL, r.x + pad, y, C_DIM, "Your games run as the host. Pick one.");
+        gfx_text(FONT_SMALL, r.x + pad, y, C_DIM, "All installed games. Switch 1 and native Switch 2 Hosts are supported.");
         for (int k = 0; k < HOST_ROWS && U.host_top + k < U.host_row_count; k++) {
             int i = U.host_top + k;
             Rect row = {r.x + pad, y + 32 + 58 * k, w - pad * 2, 52};
@@ -377,8 +493,10 @@ static void draw_dialog(void) {
                 const AppEntry *a = &U.apps[U.host_rows[i].i];
                 hosts_hex(a->id, hex);
                 gfx_text_ellipsis(FONT_BODY_BOLD, row.x + 16, row.y + 4, row.w - 32, C_TEXT, a->name[0] ? a->name : hex);
-                gfx_text_ellipsis(FONT_SMALL, row.x + 16, row.y + 28, row.w - 32, C_FAINT,
-                                  L->hs.spare_count ? "Not set up yet" : "Not set up yet  \xe2\x80\xa2  no free slot");
+                char candidate_sub[128];
+                snprintf(candidate_sub, sizeof(candidate_sub), "%s  \xe2\x80\xa2  %s",
+                         host_platform_label(a->id), L->hs.spare_count ? "Not set up yet" : "No free slot");
+                gfx_text_ellipsis(FONT_SMALL, row.x + 16, row.y + 28, row.w - 32, C_FAINT, candidate_sub);
                 continue;
             }
             int hi = U.host_rows[i].i;
@@ -390,6 +508,51 @@ static void draw_dialog(void) {
                 int tw = gfx_text_width(FONT_SMALL, "Shown") + 22;
                 pill(row.x + row.w - tw - 12, row.y + 12, "Shown", RGBA(0x3f, 0xb9, 0x7a, 40), C_ACCENT);
             }
+        }
+        bx -= hint_w("B", "Close");
+        hint(bx, by, "B", "Close");
+        if (U.host_sel >= 0 && U.host_sel < U.host_row_count && !U.host_rows[U.host_sel].app &&
+            L->hs.list[U.host_rows[U.host_sel].i].id != SEEDSOW_TITLE) {
+            bx -= 28 + hint_w("X", "Remove donor");
+            hint(bx, by, "X", "Remove donor");
+        }
+        bx -= 28 + hint_w("A", "Choose");
+        hint(bx, by, "A", "Choose");
+        return;
+    }
+    if (U.dlg == DLG_SAVE_GAMES) {
+        gfx_text(FONT_SMALL, r.x + pad, y, C_DIM,
+                 "Delete SeedSwap slots for a game. Nintendo's saves on the console are never touched.");
+        for (int k = 0; k < HOST_ROWS && U.save_game_top + k < U.save_game_count; k++) {
+            int row_index = U.save_game_top + k;
+            int gi = U.save_game_rows[row_index];
+            if (gi < 0 || gi >= U.lib.count) continue;
+            const Game *g = &U.lib.games[gi];
+            Rect row = {r.x + pad, y + 32 + 58 * k, w - pad * 2, 52};
+            gfx_round(row, 12, row_index == U.save_game_sel ? C_SEL : C_PANEL2);
+            if (row_index == U.save_game_sel) gfx_round_outline(row, 12, 2, C_ACCENT);
+            gfx_text_ellipsis(FONT_BODY_BOLD, row.x + 16, row.y + 4, row.w - 150, C_TEXT, g->name);
+            char sub[72];
+            snprintf(sub, sizeof(sub), "%d saved slot%s", g->save_slots, g->save_slots == 1 ? "" : "s");
+            gfx_text(FONT_SMALL, row.x + row.w - gfx_text_width(FONT_SMALL, sub) - 16, row.y + 18, C_DIM, sub);
+        }
+        bx -= hint_w("B", "Close");
+        hint(bx, by, "B", "Close");
+        bx -= 28 + hint_w("A", "Delete slots");
+        hint(bx, by, "A", "Delete slots");
+        return;
+    }
+    if (U.dlg == DLG_GAME_MENU) {
+        int row_y = y;
+        if (U.menu_note[0]) {
+            int nh = gfx_text_wrap(FONT_SMALL, r.x + pad, row_y, w - pad * 2, 3, C_DIM, U.menu_note);
+            row_y += nh + 16;
+        }
+        for (int i = 0; i < U.menu_count; i++) {
+            Rect row = {r.x + pad, row_y + 54 * i, w - pad * 2, 46};
+            gfx_round(row, 12, i == U.menu_sel ? C_SEL : C_PANEL2);
+            if (i == U.menu_sel) gfx_round_outline(row, 12, 2, C_ACCENT);
+            gfx_text_ellipsis(FONT_BODY_BOLD, row.x + 16, row.y + 10, row.w - 32, C_TEXT, U.menu_labels[i]);
         }
         bx -= hint_w("B", "Close");
         hint(bx, by, "B", "Close");
@@ -449,10 +612,20 @@ static void draw_dialog(void) {
                        : U.act == ACT_DLC_REMOVE ? "Remove" : U.act == ACT_COMPAT_REVERT ? "Remove"
                        : U.act == ACT_CONVERT ? (U.plan.programs[U.plan_prog].library >= 0 ? "Update" : "Convert")
                        : U.act == ACT_DELETE_DUMPS ? "Delete" : U.act == ACT_SET_USER ? "Choose"
-                       : U.act == ACT_ADD_HOST ? "Set up" : U.act == ACT_MOVE ? "Move" : "Back up";
+                       : U.act == ACT_ADD_HOST ? "Set up" : U.act == ACT_MOVE ? "Move"
+                       : U.act == ACT_DELETE_GAME ? "Delete files" : U.act == ACT_DELETE_SAVES ? "Delete saves"
+                       : U.act == ACT_REMOVE_HOST ? "Remove donor" : "Back up";
         const char *no = U.act == ACT_DELETE_DUMPS ? "Keep" : "Cancel";
         bx -= hint_w("B", no);
         hint(bx, by, "B", no);
+        if ((U.act == ACT_DELETE_GAME && U.delete_game_has_saves) ||
+            (U.act == ACT_REMOVE_HOST && U.delete_host_has_saves) ||
+            (U.act == ACT_NUP_INSTALL && U.nup_older)) {
+            const char *x_label = U.act == ACT_DELETE_GAME ? "Delete + saves" :
+                                  U.act == ACT_REMOVE_HOST ? "Delete saves" : "Install older";
+            bx -= 28 + hint_w("X", x_label);
+            hint(bx, by, "X", x_label);
+        }
         bx -= 28 + hint_w("A", ok);
         hint(bx, by, "A", ok);
     } else {
@@ -463,6 +636,7 @@ static void draw_dialog(void) {
 
 static void redraw(void);
 static const char *when_text(void);
+static const char *when_text_for_host(const Host *host);
 
 static bool progress_cb(float frac, const char *text) {
     uint64_t now = plat_ms();
@@ -504,6 +678,27 @@ static void run_action(void) {
         else
             message(C_BAD, "Switch failed", "%s\n\n%s", err,
                     backed_up ? "Your save was backed up first (Saves tab)." : "Nothing was changed.");
+        break;
+    }
+    case ACT_UNLOAD_HOST: {
+        if (U.act_arg < 0 || U.act_arg >= L->count) break;
+        char name[128], host_name[64];
+        Game *g = &L->games[U.act_arg];
+        snprintf(name, sizeof(name), "%s", g->name);
+        const Host *h = lib_game_host(L, g);
+        snprintf(host_name, sizeof(host_name), "%s", h ? h->name : "the host");
+        begin_progress("Unloading game from host");
+        bool ok = lib_unload_host(L, U.act_arg, progress_cb, err, sizeof(err));
+        char note[260];
+        snprintf(note, sizeof(note), "%s%s", L->switch_note[0] ? "\n\n" : "", L->switch_note);
+        bool backed_up = L->switch_backed_up;
+        reload();
+        if (ok)
+            message(C_ACCENT, "Game unloaded", "%s was removed from %s. The host's original game is active again; %s remains in Library with its saved slot. %s%s",
+                    name, host_name, name, when_text(), note);
+        else
+            message(C_BAD, "Could not unload", "%s\n\n%s", err,
+                    backed_up ? "The outgoing save was backed up first (Saves tab)." : "Nothing was changed.");
         break;
     }
     case ACT_BACKUP: {
@@ -637,6 +832,35 @@ static void run_action(void) {
                  ndel == 1 ? "" : "s", freed);
         return;
     }
+    case ACT_NUP_INSTALL: {
+        if (U.act_arg < 0 || U.act_arg >= U.nsp_count || !U.nsps[U.act_arg].is_nup) {
+            message(C_WARN, "NUP selection changed", "Refresh the Convert tab and select the NUP again.");
+            break;
+        }
+        char path[320], title[128];
+        snprintf(path, sizeof(path), "%s", U.nsps[U.act_arg].path);
+        snprintf(title, sizeof(title), "%s", U.nsps[U.act_arg].name[0] ? U.nsps[U.act_arg].name : U.nsps[U.act_arg].file);
+        begin_progress("Installing Switch 2 NUP");
+        NupResult res = {0};
+        plat_keep_awake(true);
+        bool ok = nup_install(L, path, U.allow_older, progress_cb, &res, err, sizeof(err));
+        plat_keep_awake(false);
+        U.allow_older = false;
+        U.nup_older = false;
+        reload();
+        if (!ok) {
+            message(C_BAD, "NUP not installed", "%s\n\n%s was not changed.", err, title);
+        } else if (res.addons_not_installed > 0) {
+            message(C_WARN, res.replaced ? "Game updated; DLC left out" : "NUP installed; DLC left out",
+                    "%s %s is now in the Library. The game and newest update were installed without prod.keys.\n\n%d DLC/add-on package%s were detected but not imported by this installer.",
+                    res.name, res.version, res.addons_not_installed, res.addons_not_installed == 1 ? "" : "s");
+        } else {
+            message(C_ACCENT, res.replaced ? "Game updated" : "NUP installed",
+                    "%s %s is now in the Library. The game and newest update were installed without prod.keys.\n\nSwitch to it in Library when ready.",
+                    res.name, res.version);
+        }
+        break;
+    }
     case ACT_DELETE_DUMPS: {
         int done = 0;
         for (int k = 0; k < 2; k++)
@@ -653,7 +877,7 @@ static void run_action(void) {
         AppEntry app = U.apps[U.act_arg];
         char name[64];
         snprintf(name, sizeof(name), "%s", app.name[0] ? app.name : "The game");
-        bool ok = lib_host_add(L, app.id, app.name, err, sizeof(err));
+        bool ok = lib_host_add(L, app.id, app.application_id, app.name, err, sizeof(err));
         reload();
         if (ok)
             message(C_ACCENT, "Almost ready", "Restart and run the launcher (A). Then start %s once from the HOME menu "
@@ -674,6 +898,67 @@ static void run_action(void) {
         else message(C_BAD, "Move failed", "%s", err);
         break;
     }
+    case ACT_DELETE_GAME: {
+        Game *g = &L->games[U.act_arg];
+        char name[128];
+        int save_slots = g->save_slots;
+        bool delete_saves = U.delete_game_save;
+        snprintf(name, sizeof(name), "%s", g->name);
+        begin_progress("Deleting game files");
+        plat_keep_awake(true);
+        bool ok = lib_delete_game(L, U.act_arg, delete_saves, err, sizeof(err));
+        plat_keep_awake(false);
+        reload();
+        if (ok && err[0])
+            message(C_WARN, "Game removed; cleanup incomplete", "%s", err);
+        else if (ok && delete_saves)
+            message(C_ACCENT, "Game and saves deleted", "Removed %s and its %d saved slot%s from the SD card. The installed title and Nintendo save are untouched.",
+                    name, save_slots, save_slots == 1 ? "" : "s");
+        else if (ok && save_slots)
+            message(C_ACCENT, "Game files removed", "%s's game files are gone. Its %d saved slot%s remain linked in Library as Save only; you can delete them later or convert the game again.",
+                    name, save_slots, save_slots == 1 ? "" : "s");
+        else if (ok)
+            message(C_ACCENT, "Game removed", "%s and its game files were removed from the Library and SD card.", name);
+        else message(C_BAD, "Game not deleted", "%s", err);
+        break;
+    }
+    case ACT_DELETE_SAVES: {
+        Game *g = &L->games[U.act_arg];
+        char name[128];
+        int save_slots = g->save_slots;
+        snprintf(name, sizeof(name), "%s", g->name);
+        begin_progress("Deleting saved slots");
+        plat_keep_awake(true);
+        bool ok = lib_delete_saves(L, U.act_arg, err, sizeof(err));
+        plat_keep_awake(false);
+        reload();
+        U.delete_saves_from_tab = false;
+        if (ok) message(C_ACCENT, "Saved slots deleted", "Removed %d saved slot%s for %s. The Nintendo save on the console was not touched.",
+                        save_slots, save_slots == 1 ? "" : "s", name);
+        else message(C_BAD, "Saved slots not deleted", "%s", err);
+        break;
+    }
+    case ACT_REMOVE_HOST: {
+        char name[64];
+        int saved_slots = 0;
+        bool delete_saves = U.delete_host_saves;
+        if (U.act_arg < 0 || U.act_arg >= L->hs.count) { message(C_BAD, "Donor not found", "Refresh the Library and try again."); break; }
+        snprintf(name, sizeof(name), "%s", L->hs.list[U.act_arg].name);
+        saved_slots = ui_host_saved_slots(L, U.act_arg);
+        begin_progress("Removing donor");
+        plat_keep_awake(true);
+        bool ok = lib_host_remove(L, U.act_arg, delete_saves, err, sizeof(err));
+        plat_keep_awake(false);
+        reload();
+        if (ok && err[0]) message(C_WARN, "Donor removed; save cleanup incomplete", "%s", err);
+        else if (ok && delete_saves) message(C_ACCENT, "Donor removed", "%s remains installed. Its %d SeedSwap saved slot%s were deleted; the Nintendo save is untouched. Restart and run the launcher (A).",
+                                             name, saved_slots, saved_slots == 1 ? "" : "s");
+        else if (ok && saved_slots) message(C_ACCENT, "Donor removed", "%s remains installed. Its %d SeedSwap saved slot%s remain linked in Library as Save only. Restart and run the launcher (A).",
+                                           name, saved_slots, saved_slots == 1 ? "" : "s");
+        else if (ok) message(C_ACCENT, "Donor removed", "%s remains installed on the console and its Nintendo save is untouched. Restart and run the launcher (A) before choosing another donor.", name);
+        else message(C_BAD, "Donor not removed", "%s", err);
+        break;
+    }
     case ACT_SET_USER: {
         UserRow row = U.users[U.act_arg];
         bool ok = users_set_play(L, &row, err, sizeof(err));
@@ -690,6 +975,10 @@ static void run_action(void) {
     default: U.dlg = DLG_NONE;
     }
     U.act = ACT_NONE;
+    U.delete_game_has_saves = false;
+    U.delete_game_save = false;
+    U.delete_host_has_saves = false;
+    U.delete_host_saves = false;
 }
 
 // The play-user list (users.h). keep: the user to select again ("" = the play user).
@@ -798,9 +1087,14 @@ typedef struct { const char *btn, *label; } Hint;
 
 static void draw_footer(const Hint *h, int n, const char *status, Color sc) {
     gfx_fill((Rect){32, 664, SCREEN_W - 64, 1}, C_LINE);
+    int hints_width = n > 1 ? 26 * (n - 1) : 0;
+    for (int i = 0; i < n; i++) hints_width += hint_w(h[i].btn, h[i].label);
     if (status) {
+        int status_width = SCREEN_W - 40 - hints_width - 58 - 16;
+        if (status_width > 560) status_width = 560;
+        if (status_width < 80) status_width = 80;
         gfx_circle(44, 692, 5, sc);
-        gfx_text_ellipsis(FONT_SMALL, 58, 680, 560, C_DIM, status);
+        gfx_text_ellipsis(FONT_SMALL, 58, 680, status_width, C_DIM, status);
     }
     int x = SCREEN_W - 40;
     for (int i = n - 1; i >= 0; i--) {
@@ -821,18 +1115,20 @@ static void loader_status(const char **text, Color *c) {
 }
 
 // when the switched game starts, for the dialogs
-static const char *when_text(void) {
+static const char *when_text_for_host(const Host *host) {
     static char buf[200];
     const Library *L = &U.lib;
+    const char *name = host ? host->name : "the selected donor";
     if (!L->play_user_set)
         snprintf(buf, sizeof(buf), "Choose who plays first: Saves tab, Y.");
     else if (L->loader == LOADER_LIVE)
-        snprintf(buf, sizeof(buf), "Start %s on %s to play.", lib_host(L)->name, L->play_user_name);
+        snprintf(buf, sizeof(buf), "Start %s on %s to play.", name, L->play_user_name);
     else
-        snprintf(buf, sizeof(buf), "Run the launcher (A), then start %s on %s to play.", lib_host(L)->name,
-                 L->play_user_name);
+        snprintf(buf, sizeof(buf), "Run the launcher (A), then start %s on %s to play.", name, L->play_user_name);
     return buf;
 }
+
+static const char *when_text(void) { return when_text_for_host(lib_host(&U.lib)); }
 
 // ---- Library
 static void draw_library(void) {
@@ -849,7 +1145,14 @@ static void draw_library(void) {
         if (sel) gfx_round_outline(r, 16, 2, C_ACCENT);
         game_icon(g, (Rect){r.x + 8, r.y + 6, 72, 72}, false);
         int bx = r.x + r.w - 16;
-        if (g->active) {
+        if (g->pinned_donor) {
+            const char *donor_label = game_platform_rank(g) == 0 ? "S2 DONOR" : "S1 DONOR";
+            int w = gfx_text_width(FONT_SMALL, donor_label) + 22;
+            bx -= w;
+            pill(bx, r.y + 14, donor_label, RGBA(122, 184, 245, 45), C_INFO);
+            bx -= 8;
+        }
+        if (g->active || (g->builtin && g->pinned_donor)) {
             int w = gfx_text_width(FONT_SMALL, "ACTIVE") + 22;
             bx -= w;
             pill(bx, r.y + 14, "ACTIVE", C_ACCENT, C_ACCENT_DK);
@@ -858,6 +1161,11 @@ static void draw_library(void) {
             int w = gfx_text_width(FONT_SMALL, "OTHER HOST") + 22;
             bx -= w;
             pill(bx, r.y + 14, "OTHER HOST", C_PANEL2, C_DIM);
+            bx -= 8;
+        } else if (g->save_only) {
+            int w = gfx_text_width(FONT_SMALL, "SAVE ONLY") + 22;
+            bx -= w;
+            pill(bx, r.y + 14, "SAVE ONLY", RGBA(122, 184, 245, 45), C_INFO);
             bx -= 8;
         } else if (!g->builtin && !g->parked) {
             int w = gfx_text_width(FONT_SMALL, "NO FILES") + 22;
@@ -870,7 +1178,8 @@ static void draw_library(void) {
         const char *st;
         Color sc;
         status_style(g, &st, &sc);
-        snprintf(sub, sizeof(sub), "%s%s%s", g->publisher[0] ? g->publisher : (g->builtin ? "" : "Unknown publisher"),
+        const char *pub = g->publisher[0] ? g->publisher : (g->builtin ? "" : "Unknown publisher");
+        snprintf(sub, sizeof(sub), "%s%s%s%s%s", game_platform_label(g), pub[0] ? "  \xe2\x80\xa2  " : "", pub,
                  g->version[0] ? "  \xe2\x80\xa2  " : "", g->version);
         gfx_circle(r.x + 102, r.y + 58, 5, sc);
         gfx_text_ellipsis(FONT_SMALL, r.x + 114, r.y + 46, r.w - 130, C_DIM, sub[0] ? sub : st);
@@ -912,19 +1221,30 @@ static void draw_library(void) {
     char v[160], a[32], b[32];
     int fy = d.y + 224, fx = d.x + 28, fw = d.w - 56;
     if (g->builtin) snprintf(v, sizeof(v), "Installed on the console");
+    else if (g->save_only) snprintf(v, sizeof(v), "Removed (saved data retained)");
     else if (g->romfs_size >= 0) {
         fmt_bytes(g->romfs_size + (g->exefs_size > 0 ? g->exefs_size : 0), a, sizeof(a));
         snprintf(v, sizeof(v), "%s", a);
     } else snprintf(v, sizeof(v), "Files not on the SD card");
-    info_row(fx, fy, fw, "Game files", v, g->builtin || gh || g->parked ? C_TEXT : C_BAD);
+    info_row(fx, fy, fw, "Game files", v, g->save_only ? C_INFO : g->builtin || gh || g->parked ? C_TEXT : C_BAD);
     fy += 34;
     if (g->active || (gh && !g->builtin)) snprintf(v, sizeof(v), "In use by %s", L->play_user_name);
     else if (g->slot) {
         fmt_bytes(g->slot_stats.bytes, b, sizeof(b));
         snprintf(v, sizeof(v), "Kept (%s)", b);
-    } else snprintf(v, sizeof(v), "None yet");
-    info_row(fx, fy, fw, "Save", v, g->slot || g->active || gh ? C_TEXT : C_DIM);
+    } else if (g->save_slots) snprintf(v, sizeof(v), "Kept for %d user%s", g->save_slots, g->save_slots == 1 ? "" : "s");
+    else snprintf(v, sizeof(v), "None yet");
+    info_row(fx, fy, fw, "Save", v, g->save_slots || g->active || gh ? C_TEXT : C_DIM);
     fy += 34;
+    if (g->switch2_edition) {
+        info_row(fx, fy, fw, "Edition", g->aoc_verified ? "Switch 2 Edition (AOC verified)"
+                 : "Switch 2 Edition (local AOC unverified)", g->aoc_verified ? C_ACCENT : C_WARN);
+        fy += 34;
+        if (g->switch2_upgrade_embedded) {
+            info_row(fx, fy, fw, "Upgrade Pack", "Included in native Program 1", C_ACCENT);
+            fy += 34;
+        }
+    }
     if (g->title_id) {
         // "v4.0.1 (1507328)": the display version and, when it says more, the package's version number
         char num[40] = "";
@@ -960,19 +1280,18 @@ static void draw_library(void) {
     }
     // action (sized first, so the notes above it get only the room that is left)
     Rect act = {d.x + 24, d.y + d.h - 96, d.w - 48, 72};
-    const char *why = lib_switch_blocker(L, U.sel[TAB_LIBRARY]);
+    const char *why = g->builtin ? NULL : lib_switch_blocker(L, U.sel[TAB_LIBRARY]);
     const char *ntitle = NULL, *nbody = NULL;
     Color ncol = C_ACCENT;
-    char nb[200], mt[96];
-    bool elsewhere = gh && !g->builtin && L->host_chosen && g->host != L->host;
-    const char *mwhy = elsewhere ? lib_move_blocker(L, U.sel[TAB_LIBRARY]) : NULL;
-    if (g->active) {
-        snprintf(nb, sizeof(nb), "%s", when_text());
+    char nb[200];
+    if (g->builtin) {
+        snprintf(nb, sizeof(nb), "%s games are routed to this donor automatically.", game_platform_label(g));
+        ntitle = g->pinned_donor ? "Active donor" : "Donor not selected";
+        nbody = nb;
+        ncol = g->pinned_donor ? C_ACCENT : C_INFO;
+    } else if (g->active) {
+        snprintf(nb, sizeof(nb), "%s", when_text_for_host(gh));
         ntitle = "Active game", nbody = nb;
-    } else if (elsewhere) {
-        snprintf(mt, sizeof(mt), "In %s", gh->name);
-        snprintf(nb, sizeof(nb), "%s", mwhy ? mwhy : "Press A to move it here, with its save.");
-        ntitle = mt, nbody = nb, ncol = mwhy ? C_WARN : C_INFO;
     } else if (why) {
         ntitle = "Can't switch yet", nbody = why, ncol = C_WARN;
     }
@@ -1025,17 +1344,165 @@ static void library_compat(void) {
     run_action();
 }
 
+static void menu_add(Action action, const char *label) {
+    if (U.menu_count >= 4) return;
+    U.menu_actions[U.menu_count] = action;
+    snprintf(U.menu_labels[U.menu_count], sizeof(U.menu_labels[0]), "%s", label);
+    U.menu_count++;
+}
+
+static void open_game_menu(void) {
+    Library *L = &U.lib;
+    if (!L->count || U.sel[TAB_LIBRARY] < 0 || U.sel[TAB_LIBRARY] >= L->count) return;
+    int idx = U.sel[TAB_LIBRARY];
+    Game *g = &L->games[idx];
+    U.menu_count = U.menu_sel = 0;
+    U.delete_saves_from_tab = false;
+    U.menu_game = idx;
+    U.menu_note[0] = 0;
+    if (g->builtin) {
+        if (g->host >= 0 && g->host < L->hs.count) {
+            const Host *h = &L->hs.list[g->host];
+            if (h->id == SEEDSOW_TITLE)
+                snprintf(U.menu_note, sizeof(U.menu_note), "Seedsow is the required base host and can't be removed.");
+            else if (h->overlay_present)
+                snprintf(U.menu_note, sizeof(U.menu_note), "Switch back to %s itself before removing it as a donor.", h->name);
+            else menu_add(ACT_REMOVE_HOST, "Remove from donor list");
+        }
+    } else if (g->unknown) {
+        snprintf(U.menu_note, sizeof(U.menu_note), "This is an unrecognised overlay, not a normal library package. It can't be deleted here.");
+    } else if (g->active) {
+        menu_add(ACT_UNLOAD_HOST, "Unload from host");
+        snprintf(U.menu_note, sizeof(U.menu_note), "Return the host to its own game without deleting this game or its saved slot.");
+    } else if (!g->save_only) {
+        menu_add(ACT_DELETE_GAME, "Delete game files");
+    }
+    if (g->save_slots) menu_add(ACT_DELETE_SAVES, "Delete saved slots");
+    if (!U.menu_count) {
+        message(C_INFO, g->name, "%s", U.menu_note[0] ? U.menu_note : "There is nothing to manage for this entry.");
+        return;
+    }
+    U.dlg = DLG_GAME_MENU;
+    U.dlg_color = C_INFO;
+    snprintf(U.dlg_title, sizeof(U.dlg_title), "Manage %s", g->name);
+}
+
+static void game_menu_choose(void) {
+    if (U.menu_sel < 0 || U.menu_sel >= U.menu_count || U.menu_game < 0 || U.menu_game >= U.lib.count) return;
+    Action action = U.menu_actions[U.menu_sel];
+    int idx = U.menu_game;
+    Game *g = &U.lib.games[idx];
+    U.dlg = DLG_CONFIRM;
+    U.act = action;
+    U.dlg_color = C_WARN;
+    U.delete_game_has_saves = action == ACT_DELETE_GAME && g->save_slots > 0;
+    U.delete_game_save = false;
+    U.delete_host_has_saves = action == ACT_REMOVE_HOST && ui_host_saved_slots(&U.lib, g->host) > 0;
+    U.delete_host_saves = false;
+    if (action == ACT_DELETE_GAME) {
+        U.act_arg = idx;
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Delete %s's game files?", g->name);
+        if (g->save_slots)
+            snprintf(U.dlg_body, sizeof(U.dlg_body), "This removes the game files from the SD card. It does not uninstall the title from the console.\n\nA removes the game files but keeps %d saved slot%s; the entry stays in Library as Save only. X removes the game files and every saved slot for all users.",
+                     g->save_slots, g->save_slots == 1 ? "" : "s");
+        else
+            snprintf(U.dlg_body, sizeof(U.dlg_body), "This removes the game's files from the SD card. The installed donor game and its Nintendo save are not touched.");
+    } else if (action == ACT_DELETE_SAVES) {
+        U.act_arg = idx;
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Delete saved slots for %s?", g->name);
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "This removes %d SeedSwap saved slot%s for all users from the SD card. It does not touch the actual Nintendo save stored on the console.",
+                 g->save_slots, g->save_slots == 1 ? "" : "s");
+    } else if (action == ACT_UNLOAD_HOST) {
+        U.act_arg = idx;
+        const Host *h = lib_game_host(&U.lib, g);
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Unload %s from %s?", g->name, h ? h->name : "its host");
+        snprintf(U.dlg_body, sizeof(U.dlg_body), "SeedSwap switches the host back to its own original game. %s stays in the Library and its saved slot is kept. The host's own Nintendo save is restored. No game files or installed titles are deleted.", g->name);
+    } else if (action == ACT_REMOVE_HOST) {
+        U.act_arg = g->host;
+        int slots = ui_host_saved_slots(&U.lib, g->host);
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Remove %s as a donor?", g->name);
+        if (slots)
+            snprintf(U.dlg_body, sizeof(U.dlg_body), "This removes the donor only from SeedSwap and frees its host slot. The game remains installed. A removes the donor but keeps %d SeedSwap saved slot%s linked as Save only; X also deletes those saved slots. The Nintendo save is untouched.\n\nRestart and run the launcher (A) to apply the change.",
+                     slots, slots == 1 ? "" : "s");
+        else
+            snprintf(U.dlg_body, sizeof(U.dlg_body), "This removes the game only from SeedSwap's donor list and frees its host slot. The game remains installed on the console and its Nintendo save is untouched.\n\nRestart and run the launcher (A) to apply the change.");
+    }
+}
+
 static void open_hosts(void) {
     Library *L = &U.lib;
     U.host_row_count = 0;
     for (int i = 0; i < L->hs.count; i++) U.host_rows[U.host_row_count++] = (HostRow){false, i};
-    U.app_count = L->hs.ini ? lib_host_candidates(L, U.apps, 64) : 0;   // an image without host slots: Seedsow only
+    U.app_count = L->hs.ini ? lib_host_candidates(L, U.apps, INSTALLED_APPS_MAX) : 0;  // no host slots: Seedsow only
     for (int i = 0; i < U.app_count; i++) U.host_rows[U.host_row_count++] = (HostRow){true, i};
     U.host_sel = L->host_chosen ? L->host : 0;
     U.host_top = U.host_sel >= HOST_ROWS ? U.host_sel - HOST_ROWS + 1 : 0;
     U.dlg = DLG_HOSTS;
     U.dlg_color = C_ACCENT;
     snprintf(U.dlg_title, sizeof(U.dlg_title), "Hosts");
+}
+
+static void open_saved_games(void) {
+    int keep = U.save_game_sel;
+    U.save_game_count = 0;
+    for (int i = 0; i < U.lib.count && U.save_game_count < MAX_GAMES; i++)
+        if (U.lib.games[i].save_slots > 0) U.save_game_rows[U.save_game_count++] = i;
+    if (!U.save_game_count) {
+        message(C_INFO, "No saved slots", "There are no SeedSwap saved slots to delete.");
+        return;
+    }
+    if (keep >= U.save_game_count) keep = U.save_game_count - 1;
+    if (keep < 0) keep = 0;
+    U.save_game_sel = keep;
+    if (U.save_game_sel < U.save_game_top) U.save_game_top = U.save_game_sel;
+    if (U.save_game_sel >= U.save_game_top + HOST_ROWS) U.save_game_top = U.save_game_sel - HOST_ROWS + 1;
+    U.dlg = DLG_SAVE_GAMES;
+    U.dlg_color = C_WARN;
+    snprintf(U.dlg_title, sizeof(U.dlg_title), "Delete saved slots");
+}
+
+static void saved_game_delete_confirm(void) {
+    if (U.save_game_sel < 0 || U.save_game_sel >= U.save_game_count) return;
+    int idx = U.save_game_rows[U.save_game_sel];
+    if (idx < 0 || idx >= U.lib.count) return;
+    const Game *g = &U.lib.games[idx];
+    U.act = ACT_DELETE_SAVES;
+    U.act_arg = idx;
+    U.delete_saves_from_tab = true;
+    U.dlg = DLG_CONFIRM;
+    U.dlg_color = C_WARN;
+    snprintf(U.dlg_title, sizeof(U.dlg_title), "Delete saved slots for %s?", g->name);
+    snprintf(U.dlg_body, sizeof(U.dlg_body),
+             "This removes %d SeedSwap saved slot%s for all users from the SD card. It does not touch the actual Nintendo save stored on the console.",
+             g->save_slots, g->save_slots == 1 ? "" : "s");
+}
+
+static void remove_host_confirm(int host_index) {
+    if (host_index < 0 || host_index >= U.lib.hs.count) return;
+    const Host *h = &U.lib.hs.list[host_index];
+    if (h->id == SEEDSOW_TITLE) {
+        message(C_WARN, "Required host", "Seedsow is the required base host and cannot be removed.");
+        return;
+    }
+    if (h->overlay_present) {
+        message(C_WARN, "Donor is in use", "Switch back to %s itself before removing it as a donor.", h->name);
+        return;
+    }
+    int slots = ui_host_saved_slots(&U.lib, host_index);
+    U.act = ACT_REMOVE_HOST;
+    U.act_arg = host_index;
+    U.delete_host_has_saves = slots > 0;
+    U.delete_host_saves = false;
+    U.dlg = DLG_CONFIRM;
+    U.dlg_color = C_WARN;
+    snprintf(U.dlg_title, sizeof(U.dlg_title), "Remove %s as a donor?", h->name);
+    if (slots)
+        snprintf(U.dlg_body, sizeof(U.dlg_body),
+                 "This removes the donor from SeedSwap and frees its host slot. The installed game remains on the console. A removes the donor but keeps %d SeedSwap saved slot%s linked as Save only; X also deletes those slots. The Nintendo save is untouched.",
+                 slots, slots == 1 ? "" : "s");
+    else
+        snprintf(U.dlg_body, sizeof(U.dlg_body),
+                 "This removes the donor from SeedSwap and frees its host slot. The installed game and Nintendo save remain untouched.");
 }
 
 static void add_host_confirm(int app) {
@@ -1053,8 +1520,9 @@ static void add_host_confirm(int app) {
     U.dlg_color = C_ACCENT;
     snprintf(U.dlg_title, sizeof(U.dlg_title), "Use %s as a host?", a->name[0] ? a->name : hex);
     snprintf(U.dlg_body, sizeof(U.dlg_body), "It takes a free slot (%d left) and still plays as itself until you put a "
-             "game in it.\n\nAfterwards: restart, run the launcher (A), start it once and open SeedSwap again.",
-             U.lib.hs.spare_count);
+             "game in it.\n\nA Host can run games from its own platform: Switch 1 with Switch 1, or native "
+             "Switch 2 with native Switch 2. Switch 2 Edition packages are the exception; their AOC provenance is shown before switching.\n\nAfterwards: "
+             "restart, run the launcher (A), start it once and open SeedSwap again.", U.lib.hs.spare_count);
 }
 
 static void hosts_choose(void) {
@@ -1066,7 +1534,8 @@ static void hosts_choose(void) {
     if (i != L->host || !L->host_chosen) {
         lib_set_host(L, i);
         reload();
-        U.sel[TAB_LIBRARY] = lib_active(L) >= 0 ? lib_active(L) : 0;
+        int donor = current_donor_row();
+        U.sel[TAB_LIBRARY] = donor >= 0 ? donor : (lib_active(L) >= 0 ? lib_active(L) : 0);
     }
 }
 
@@ -1080,43 +1549,52 @@ static void library_activate(void) {
     Library *L = &U.lib;
     if (!L->count) return;
     int i = U.sel[TAB_LIBRARY];
+    if (i < 0 || i >= L->count) return;
     Game *g = &L->games[i];
-    const char *why = lib_switch_blocker(L, i);
-    if (g->active) { message(C_ACCENT, g->name, "%s", when_text()); return; }
-    const Host *other = !g->builtin ? lib_game_host(L, g) : NULL;
-    if (other && L->host_chosen && g->host != L->host) {   // in another host: move it here, with its save
-        const char *mwhy = lib_move_blocker(L, i);
-        if (mwhy) { message(C_WARN, "Can't move it yet", "%s", mwhy); return; }
-        U.dlg = DLG_CONFIRM;
-        U.act = ACT_MOVE;
-        U.act_arg = i;
-        char extra[120], note[300] = "";
-        if (lib_host_adds_settings(g, lib_host(L), extra, sizeof(extra))) settings_note(g, lib_host(L), extra, note, sizeof(note));
-        U.dlg_color = note[0] ? C_WARN : C_ACCENT;
-        snprintf(U.dlg_title, sizeof(U.dlg_title), "Move %s to %s?", g->name, lib_host(L)->name);
-        snprintf(U.dlg_body, sizeof(U.dlg_body), "%sIts save moves with it. %s plays as itself again. Close both games "
-                 "first.", note, other->name);
+
+    // Donor rows are informational/management entries. Both preferred donors stay active;
+    // selecting a game never changes donors through the Hosts menu.
+    if (g->builtin) {
+        if (g->pinned_donor)
+            message(C_INFO, g->name, "%s donor is ACTIVE. %s games are routed here automatically.",
+                    game_platform_label(g), game_platform_label(g));
+        else
+            message(C_INFO, g->name, "This donor isn't preferred for its platform. Choose it in Hosts (-) if needed.");
         return;
     }
+    if (g->active) {
+        const Host *active_host = lib_game_host(L, g);
+        message(C_ACCENT, g->name, "Already ACTIVE in %s.", active_host ? active_host->name : "its donor");
+        return;
+    }
+
+    int target_index = lib_game_target_host_index(L, g);
+    const Host *target_host = target_index >= 0 && target_index < L->hs.count ? &L->hs.list[target_index] : NULL;
+    const char *why = lib_switch_blocker(L, i);
     if (why) { message(C_WARN, "Can't switch yet", "%s", why); return; }
-    int a = lib_active(L);
+
+    int a = lib_active_for_host(L, target_index);
     const char *from = a >= 0 ? L->games[a].name : "the current game";
     char warn[820] = "", extra[120];
     if (!strcmp(g->status, "crashes") || !strcmp(g->status, "broken") || !strcmp(g->status, "partial")) {
         size_t nl = strlen(g->notes);
         bool dot = nl && (g->notes[nl - 1] == '.' || g->notes[nl - 1] == '!');
-        snprintf(warn, sizeof(warn), "%s %s on Seedsow. %s%s\n\n", g->name,
-                 g->status[0] == 'p' ? "only partly works" : "doesn't work", g->notes, nl && !dot ? "." : "");
+        snprintf(warn, sizeof(warn), "%s %s on %s. %s%s\n\n", g->name,
+                 g->status[0] == 'p' ? "only partly works" : "doesn't work",
+                 target_host ? target_host->name : "its donor", g->notes, nl && !dot ? "." : "");
     }
-    if (lib_host_adds_settings(g, lib_host(L), extra, sizeof(extra)))
-        settings_note(g, lib_host(L), extra, warn + strlen(warn), sizeof(warn) - strlen(warn));
+    if (g->switch2_edition && g->aoc_local_unverified)
+        snprintf(warn + strlen(warn), sizeof(warn) - strlen(warn),
+                 "Switch 2 Edition: the Upgrade Pack came from extracted local files; its original NCA/NSP signature was not independently verified. Continue only if this is your own dump.\n\n");
+    if (target_host && lib_host_adds_settings(g, target_host, extra, sizeof(extra)))
+        settings_note(g, target_host, extra, warn + strlen(warn), sizeof(warn) - strlen(warn));
     U.dlg = DLG_CONFIRM;
     U.act = ACT_SWITCH;
     U.act_arg = i;
     U.dlg_color = warn[0] ? C_WARN : C_ACCENT;
     snprintf(U.dlg_title, sizeof(U.dlg_title), "Switch to %s?", g->name);
     snprintf(U.dlg_body, sizeof(U.dlg_body), "%sYour save for %s is kept, and %s %s. %s", warn, from, g->name,
-             g->slot ? "picks up where you left off" : "starts with a new save", when_text());
+             g->slot ? "picks up where you left off" : "starts with a new save", when_text_for_host(target_host));
 }
 
 // ---- Convert
@@ -1136,10 +1614,9 @@ static void draw_convert(void) {
     Rect area = {LEFT_X, LIST_Y, LEFT_W, per * rowh};
     if (!U.nsp_count) {
         panel((Rect){area.x, area.y, area.w, LIST_H - 8});
-        gfx_text(FONT_BODY_BOLD, area.x + 28, area.y + 28, C_TEXT, "No game dumps found");
-        gfx_text_wrap(FONT_SMALL, area.x + 28, area.y + 64, area.w - 56, 6, C_DIM,
-                      "Put your dumps (.nsp, .nsz, .xci or .xcz) in SD:/seedswap/nsp or the root of the SD card, then "
-                      "press Y.");
+        gfx_text(FONT_BODY_BOLD, area.x + 28, area.y + 28, C_TEXT, "No game packages found");
+        gfx_text_wrap(FONT_SMALL, area.x + 28, area.y + 64, area.w - 56, 7, C_DIM,
+                      "Put NSP/NSZ/XCI/XCZ dumps in SD:/seedswap/nsp or the SD root. Put decrypted Switch 2 .nup packages in SD:/nups. Press Y to refresh.");
     }
     for (int k = 0; k < per && U.scroll[TAB_CONVERT] + k < U.nsp_count; k++) {
         int i = U.scroll[TAB_CONVERT] + k;
@@ -1148,15 +1625,17 @@ static void draw_convert(void) {
         bool sel = i == U.sel[TAB_CONVERT];
         gfx_round(r, 16, sel ? C_SEL : C_PANEL);
         if (sel) gfx_round_outline(r, 16, 2, C_ACCENT);
-        Color kc = n->kind == NSP_BASE ? C_ACCENT : n->kind == NSP_UPDATE ? C_INFO : n->kind == NSP_DLC ? C_WARN : C_FAINT;
+        Color kc = n->is_nup ? C_INFO : n->kind == NSP_BASE ? C_ACCENT : n->kind == NSP_UPDATE ? C_INFO : n->kind == NSP_DLC ? C_WARN : C_FAINT;
         gfx_round((Rect){r.x + 14, r.y + 14, 48, 48}, 12, RGBA(kc & 0xff, (kc >> 8) & 0xff, (kc >> 16) & 0xff, 45));
         text_center(FONT_BODY_BOLD, (Rect){r.x + 14, r.y + 14, 48, 48}, kc,
-                    n->kind == NSP_BASE ? "G" : n->kind == NSP_UPDATE ? "U" : n->kind == NSP_DLC ? "D" : "?");
+                    n->is_nup ? "N" : n->kind == NSP_BASE ? "G" : n->kind == NSP_UPDATE ? "U" : n->kind == NSP_DLC ? "D" : "?");
         gfx_text_ellipsis(FONT_BODY_BOLD, r.x + 78, r.y + 10, r.w - 96, C_TEXT, n->name[0] ? n->name : n->file);
-        char sub[96], sz[32];
+        char sub[112], sz[32];
         fmt_bytes(n->size, sz, sizeof(sz));
-        snprintf(sub, sizeof(sub), "%s%s%s  \xe2\x80\xa2  %s", dump_kind(n), n->version[0] ? "  \xe2\x80\xa2  " : "",
-                 n->version, sz);
+        if (n->is_nup)
+            snprintf(sub, sizeof(sub), "Switch 2 NUP%s%s  \xe2\x80\xa2  %s", n->version[0] ? "  \xe2\x80\xa2  " : "", n->version, sz);
+        else
+            snprintf(sub, sizeof(sub), "%s%s%s  \xe2\x80\xa2  %s", dump_kind(n), n->version[0] ? "  \xe2\x80\xa2  " : "", n->version, sz);
         gfx_text_ellipsis(FONT_SMALL, r.x + 78, r.y + 42, r.w - 96, C_DIM, sub);
     }
     scrollbar(area, U.scroll[TAB_CONVERT], U.nsp_count, per);
@@ -1164,66 +1643,106 @@ static void draw_convert(void) {
     Rect d = {RIGHT_X, LIST_Y, RIGHT_W, LIST_H - 8};
     panel(d);
     int x = d.x + 28, w = d.w - 56, y = d.y + 24;
-    char v[200], sz[32];
-    if (U.nsp_count) {
+    char v[220], sz[32];
+    const NspInfo *sel = U.nsp_count ? &U.nsps[U.sel[TAB_CONVERT]] : NULL;
+    if (sel) {
         NspInfo *n = &U.nsps[U.sel[TAB_CONVERT]];
         if (!n->inspected) nsp_inspect(n);
         y += gfx_text_wrap(FONT_TITLE, x, y, w, 2, C_TEXT, n->name[0] ? n->name : n->file) + 6;
         gfx_text_ellipsis(FONT_SMALL, x, y, w, C_FAINT, n->path);
         y += 40;
-        snprintf(v, sizeof(v), "%s (%s)", dump_kind(n), n->container);
-        info_row(x, y, w, "Content", v, C_TEXT);
-        y += 36;
-        if (n->title_id) snprintf(v, sizeof(v), "%016llX", (unsigned long long)n->title_id);
-        else snprintf(v, sizeof(v), "unknown");
-        info_row(x, y, w, "Title ID", v, C_TEXT);
-        y += 36;
-        fmt_bytes(n->size, sz, sizeof(sz));
-        if (n->ok && !n->files) snprintf(v, sizeof(v), "%s, cartridge image", sz);
-        else if (n->ok) snprintf(v, sizeof(v), "%s, %d NCA%s%s%s", sz, n->ncas, n->ncas == 1 ? "" : "s", n->ticket ? ", ticket" : ", no ticket",
-                            n->cnmt ? "" : ", no CNMT");
-        else snprintf(v, sizeof(v), "%s: %s", sz, n->err[0] ? n->err : "not read");
-        info_row(x, y, w, "Package", v, n->ok ? C_TEXT : C_BAD);
-        y += 36;
-        int gi = n->title_id ? find_by_title(nsp_base_id(n->title_id)) : -1;
-        Color lc = gi >= 0 ? C_ACCENT : C_DIM;
-        if (gi >= 0 && n->kind != NSP_DLC) {
-            // a base game or an update of a game the library holds: newer, the same, or older?
-            const Game *lg = &U.lib.games[gi];
-            const char *have = lg->version[0] ? lg->version : "version unknown";
-            switch (lib_version_relation(lg, version_code_from_text(n->version))) {
-            case VER_NEWER: snprintf(v, sizeof(v), "Newer than your %s", have); break;
-            case VER_SAME: snprintf(v, sizeof(v), "Same as your %s", have); break;
-            case VER_OLDER:
-                snprintf(v, sizeof(v), "Older than your %s", have);
-                lc = C_WARN;
-                break;
-            default: snprintf(v, sizeof(v), "In the library (%s)", have); break;
-            }
-        } else if (gi >= 0) {
-            const Game *lg = &U.lib.games[gi];
-            bool in = lib_dlc_built_in(lg, n->title_id);
-            snprintf(v, sizeof(v), "%s: %s", lg->name, in ? "added" : "not added yet");
-        } else if (n->kind == NSP_BASE) snprintf(v, sizeof(v), "Not in the library yet");
-        else snprintf(v, sizeof(v), "Its game isn't in the library");
-        info_row(x, y, w, "Library", v, lc);
-        y += 36;
+        if (n->is_nup) {
+            info_row(x, y, w, "Content", "Decrypted Switch 2 NUP", C_INFO);
+            y += 36;
+            snprintf(v, sizeof(v), "%016llX", (unsigned long long)n->title_id);
+            info_row(x, y, w, "Title ID", n->title_id ? v : "unknown", C_TEXT);
+            y += 36;
+            fmt_bytes(n->size, sz, sizeof(sz));
+            if (n->ok)
+                snprintf(v, sizeof(v), "%s, %d packages (%d updates, %d DLC)", sz, n->nup.package_count,
+                         n->nup.update_count, n->nup.addon_count);
+            else
+                snprintf(v, sizeof(v), "%s: %s", sz, n->err[0] ? n->err : "not read");
+            info_row(x, y, w, "Package", v, n->ok ? C_TEXT : C_BAD);
+            y += 36;
+            int gi = n->title_id ? find_by_title(n->title_id) : -1;
+            Color lc = gi >= 0 ? C_ACCENT : C_DIM;
+            if (gi >= 0 && n->ok) {
+                const Game *lg = &U.lib.games[gi];
+                const char *have = lg->version[0] ? lg->version : "version unknown";
+                switch (lib_version_relation(lg, n->nup.version_code)) {
+                case VER_NEWER: snprintf(v, sizeof(v), "Newer than your %s", have); break;
+                case VER_SAME: snprintf(v, sizeof(v), "Same as your %s", have); break;
+                case VER_OLDER: snprintf(v, sizeof(v), "Older than your %s", have); lc = C_WARN; break;
+                default: snprintf(v, sizeof(v), "In the library (%s)", have); break;
+                }
+            } else if (gi >= 0) snprintf(v, sizeof(v), "Already in the library");
+            else snprintf(v, sizeof(v), "Not in the library yet");
+            info_row(x, y, w, "Library", v, lc);
+            y += 36;
+            info_row(x, y, w, "Encryption", "No prod.keys required", C_ACCENT);
+        } else {
+            snprintf(v, sizeof(v), "%s (%s)", dump_kind(n), n->container);
+            info_row(x, y, w, "Content", v, C_TEXT);
+            y += 36;
+            if (n->title_id) snprintf(v, sizeof(v), "%016llX", (unsigned long long)n->title_id);
+            else snprintf(v, sizeof(v), "unknown");
+            info_row(x, y, w, "Title ID", v, C_TEXT);
+            y += 36;
+            fmt_bytes(n->size, sz, sizeof(sz));
+            if (n->ok && !n->files) snprintf(v, sizeof(v), "%s, cartridge image", sz);
+            else if (n->ok) snprintf(v, sizeof(v), "%s, %d NCA%s%s%s", sz, n->ncas, n->ncas == 1 ? "" : "s", n->ticket ? ", ticket" : ", no ticket", n->cnmt ? "" : ", no CNMT");
+            else snprintf(v, sizeof(v), "%s: %s", sz, n->err[0] ? n->err : "not read");
+            info_row(x, y, w, "Package", v, n->ok ? C_TEXT : C_BAD);
+            y += 36;
+            int gi = n->title_id ? find_by_title(nsp_base_id(n->title_id)) : -1;
+            Color lc = gi >= 0 ? C_ACCENT : C_DIM;
+            if (gi >= 0 && n->kind != NSP_DLC) {
+                const Game *lg = &U.lib.games[gi];
+                const char *have = lg->version[0] ? lg->version : "version unknown";
+                switch (lib_version_relation(lg, version_code_from_text(n->version))) {
+                case VER_NEWER: snprintf(v, sizeof(v), "Newer than your %s", have); break;
+                case VER_SAME: snprintf(v, sizeof(v), "Same as your %s", have); break;
+                case VER_OLDER: snprintf(v, sizeof(v), "Older than your %s", have); lc = C_WARN; break;
+                default: snprintf(v, sizeof(v), "In the library (%s)", have); break;
+                }
+            } else if (gi >= 0) {
+                const Game *lg = &U.lib.games[gi];
+                bool in = lib_dlc_built_in(lg, n->title_id);
+                snprintf(v, sizeof(v), "%s: %s", lg->name, in ? "added" : "not added yet");
+            } else if (n->kind == NSP_BASE) snprintf(v, sizeof(v), "Not in the library yet");
+            else snprintf(v, sizeof(v), "Its game isn't in the library");
+            info_row(x, y, w, "Library", v, lc);
+            y += 36;
+            snprintf(v, sizeof(v), "%s", U.keys_path[0] ? U.keys_path : "not found (SD:/switch/prod.keys)");
+            info_row(x, y, w, "prod.keys", v, U.keys_path[0] ? C_ACCENT : C_WARN);
+        }
     } else {
         gfx_text(FONT_TITLE, x, y, C_TEXT, "Add games");
         y += 60;
+        info_row(x, y, w, "NUP folder", "SD:/nups", C_INFO);
+        y += 36;
+        info_row(x, y, w, "NSP folder", "SD:/seedswap/nsp", C_TEXT);
     }
-    snprintf(v, sizeof(v), "%s", U.keys_path[0] ? U.keys_path : "not found (SD:/switch/prod.keys)");
-    info_row(x, y, w, "prod.keys", v, U.keys_path[0] ? C_ACCENT : C_WARN);
-    const NspInfo *sel = U.nsp_count ? &U.nsps[U.sel[TAB_CONVERT]] : NULL;
-    if (sel && sel->kind == NSP_DLC)
+
+    if (sel && sel->is_nup && !sel->nup.has_base)
+        notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_WARN, "Update only",
+                      "This NUP has no base game. SeedSwap can inspect it, but cannot install it on its own yet.");
+    else if (sel && sel->is_nup && sel->nup.has_update)
+        notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_INFO, "NUP",
+                      "Press A to install the Switch 2 game with its newest update. No prod.keys required.");
+    else if (sel && sel->is_nup)
+        notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_INFO, "NUP",
+                      "Press A to install this Switch 2 base game. No prod.keys required.");
+    else if (sel && sel->kind == NSP_DLC)
         notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_ACCENT, "DLC",
-               "Press A to add this DLC to its game. Press A again to remove it.");
+                      "Press A to add this DLC to its game. Press A again to remove it.");
     else if (sel && sel->kind == NSP_UPDATE)
         notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_INFO, "Update",
-               "Press A to update the game. The base game's dump has to be on the SD card too. Your save is kept.");
-    else
+                      "Press A to update the game. The base game's dump has to be on the SD card too. Your save is kept.");
+    else if (sel)
         notice_bottom(d.x + 24, d.y + d.h - 24, d.w - 48, C_ACCENT, "Game",
-               "Press A to add this game to the library. An update for it on the SD card is included.");
+                      "Press A to add this game to the library. An update for it on the SD card is included.");
 }
 
 // A on a dump in the Convert tab: add-on content is built into (or taken out of) its game.
@@ -1329,6 +1848,64 @@ static void convert_dumps(const NspInfo *n) {
     convert_confirm(0);
 }
 
+static void nup_confirm(const NspInfo *n) {
+    if (!n || !n->is_nup || !n->ok) {
+        message(C_BAD, "The NUP cannot be used", "%s", n && n->err[0] ? n->err : "The NUP package could not be validated.");
+        return;
+    }
+    if (!n->nup.has_base) {
+        message(C_WARN, "Update-only NUP", "This package contains a standalone update but not the base game. SeedSwap can inspect it, but the current NUP installer needs the base game and update together in one .nup file.");
+        return;
+    }
+    int gi = n->title_id ? find_by_title(n->title_id) : -1;
+    if (gi >= 0) {
+        const Game *g = &U.lib.games[gi];
+        if (g->active || g->host >= 0) {
+            message(C_WARN, "Unload the game first", "%s is currently assigned to a host. Open its Library menu and choose Unload from host before replacing it.", g->name);
+            return;
+        }
+        if (g->switch2_edition || g->switch2_upgrade_embedded || g->dlc_removable ||
+            g->aoc_verified || g->aoc_local_unverified || g->dlc[0]) {
+            message(C_WARN, "Existing DLC data", "%s has built-in DLC or Switch 2 Edition data. This NUP installer does not replace AOC images; remove that content first.", g->name);
+            return;
+        }
+    }
+    bool older = gi >= 0 && lib_version_relation(&U.lib.games[gi], n->nup.version_code) == VER_OLDER;
+    U.allow_older = false;
+    U.nup_older = older;
+    U.act = ACT_NUP_INSTALL;
+    U.act_arg = U.sel[TAB_CONVERT];
+    U.dlg = DLG_CONFIRM;
+    U.dlg_color = older ? C_WARN : C_ACCENT;
+    const char *package = n->nup.has_base ? "base game" : "standalone update";
+    char details[900] = "";
+    size_t used = 0;
+    int written = snprintf(details, sizeof(details), "NUP package: %s", package);
+    if (written > 0) used = (size_t)written;
+    if (n->nup.has_update && used < sizeof(details)) {
+        written = snprintf(details + used, sizeof(details) - used, " + newest update (%d update package%s found)",
+                           n->nup.update_count, n->nup.update_count == 1 ? "" : "s");
+        if (written > 0) used += (size_t)written;
+    }
+    if (n->nup.addon_count > 0 && used < sizeof(details))
+        snprintf(details + used, sizeof(details) - used,
+                 "\n\nDLC/add-on packages found: %d. They will not be imported by this installer yet.", n->nup.addon_count);
+    if (gi >= 0 && used < sizeof(details)) {
+        char have[64];
+        snprintf(have, sizeof(have), "%s", U.lib.games[gi].version[0] ? U.lib.games[gi].version : "unknown version");
+        size_t now = strlen(details);
+        snprintf(details + now, sizeof(details) - now, "\n\nThis replaces %s. Its SeedSwap save slot is kept.", have);
+    }
+    if (older && used < sizeof(details)) {
+        size_t now = strlen(details);
+        snprintf(details + now, sizeof(details) - now,
+                 "\n\nThis NUP is older than the version in your library. Press X to install the older version; A keeps the current one.");
+    }
+    const char *name = n->name[0] ? n->name : n->file;
+    snprintf(U.dlg_title, sizeof(U.dlg_title), "%s %s?", gi >= 0 ? "Update" : "Install", name);
+    snprintf(U.dlg_body, sizeof(U.dlg_body), "%s\n\nNo prod.keys are required: NUP already contains decrypted Switch 2 game files.", details);
+}
+
 static void convert_confirm(int k) {
     const ConvertProgram *p = &U.plan.programs[k];
     U.plan_prog = k;
@@ -1358,6 +1935,7 @@ static void convert_confirm(int k) {
         if (g->dlc[0]) snprintf(lib + strlen(lib), sizeof(lib) - strlen(lib), " Its DLC is added again.");
     }
     U.allow_older = older;
+    U.nup_older = false;
     U.act = ACT_CONVERT;
     U.dlg = DLG_CONFIRM;
     U.dlg_color = older ? C_WARN : C_ACCENT;
@@ -1370,6 +1948,7 @@ static void convert_confirm(int k) {
 static void convert_activate(void) {
     NspInfo *n = &U.nsps[U.sel[TAB_CONVERT]];
     if (!n->inspected) nsp_inspect(n);
+    if (n->is_nup) { nup_confirm(n); return; }
     if (n->kind != NSP_DLC) {
         if (!n->ok) { message(C_BAD, "The dump cannot be used", "%s: %s", n->file, n->err); return; }
         convert_dumps(n);
@@ -1448,9 +2027,11 @@ static void draw_saves(void) {
     int shown = 0;
     for (int i = 0; i < L->count && y < c.y + c.h - 120; i++) {
         const Game *g = &L->games[i];
-        if (!g->slot) continue;
-        fmt_bytes(g->slot_stats.bytes, b, sizeof(b));
-        snprintf(v, sizeof(v), "%d file%s, %s", g->slot_stats.files, g->slot_stats.files == 1 ? "" : "s", b);
+        if (!g->save_slots) continue;
+        if (g->slot) {
+            fmt_bytes(g->slot_stats.bytes, b, sizeof(b));
+            snprintf(v, sizeof(v), "%d slot%s, %s", g->save_slots, g->save_slots == 1 ? "" : "s", b);
+        } else snprintf(v, sizeof(v), "%d slot%s (other users)", g->save_slots, g->save_slots == 1 ? "" : "s");
         gfx_circle(x + 5, y + 13, 4, C_ACCENT);
         gfx_text_ellipsis(FONT_BODY, x + 20, y, w - 200, C_TEXT, g->name);
         gfx_text(FONT_SMALL, x + w - gfx_text_width(FONT_SMALL, v), y + 2, C_DIM, v);
@@ -1534,23 +2115,27 @@ void ui_draw(void) {
     switch (U.tab) {
     case TAB_LIBRARY: {
         draw_library();
-        static char host_hint[96];
-        snprintf(host_hint, sizeof(host_hint), "Host: %s", U.lib.host_chosen ? lib_host(&U.lib)->name : "none");
-        Hint h[] = {{"A", "Switch"}, {"X", "Patches"}, {"-", host_hint}, {"Y", "Refresh"}, {"+", "Exit"}};
-        draw_footer(h, 5, st, sc);
+        const char *sort_label = U.library_sort == SORT_PLATFORM ? "Sort: Platform"
+                               : U.library_sort == SORT_NAME ? "Sort: Name"
+                               : U.library_sort == SORT_SIZE ? "Sort: Size (large first)" : "Sort: Size (small first)";
+        Hint h[] = {{"A", "Switch"}, {"B", "Manage"}, {"X", "Patches"}, {"-", "Hosts"},
+                    {"< >", sort_label},
+                    {"Y", "Refresh"}, {"+", "Exit"}};
+        draw_footer(h, 7, st, sc);
         break;
     }
     case TAB_CONVERT: {
         draw_convert();
+        bool nup = U.nsp_count && U.nsps[U.sel[TAB_CONVERT]].is_nup;
         bool dlc = U.nsp_count && U.nsps[U.sel[TAB_CONVERT]].kind == NSP_DLC;
-        Hint h[] = {{"A", dlc ? "Add / remove DLC" : "Convert"}, {"Y", "Refresh"}, {"+", "Exit"}};
+        Hint h[] = {{"A", nup ? "Install NUP" : dlc ? "Add / remove DLC" : "Convert"}, {"Y", "Refresh"}, {"+", "Exit"}};
         draw_footer(U.nsp_count ? h : h + 1, U.nsp_count ? 3 : 2, st, sc);
         break;
     }
     case TAB_SAVES: {
         draw_saves();
-        Hint h[] = {{"A", "Restore"}, {"X", "Back up now"}, {"Y", "Play user"}, {"+", "Exit"}};
-        draw_footer(h, 4, st, sc);
+        Hint h[] = {{"A", "Restore"}, {"X", "Back up now"}, {"B", "Delete slots"}, {"Y", "Play user"}, {"+", "Exit"}};
+        draw_footer(h, 5, st, sc);
         break;
     }
     case TAB_LOG: {
@@ -1577,12 +2162,30 @@ bool ui_input(uint64_t b) {
         } else if (b & BTN_B) U.dlg = DLG_NONE;
         return true;
     }
+    if (U.dlg == DLG_GAME_MENU) {
+        int dy = (b & BTN_DOWN ? 1 : 0) - (b & BTN_UP ? 1 : 0);
+        if (dy && U.menu_count) U.menu_sel = (U.menu_sel + dy + U.menu_count) % U.menu_count;
+        if (b & BTN_A) game_menu_choose();
+        else if (b & BTN_B) U.dlg = DLG_NONE;
+        return true;
+    }
     if (U.dlg == DLG_HOSTS) {
         int dy = (b & BTN_DOWN ? 1 : 0) - (b & BTN_UP ? 1 : 0), rows = U.host_row_count;
         if (dy && rows) U.host_sel = (U.host_sel + dy + rows) % rows;
         if (U.host_sel < U.host_top) U.host_top = U.host_sel;
         if (U.host_sel >= U.host_top + HOST_ROWS) U.host_top = U.host_sel - HOST_ROWS + 1;
         if (b & BTN_A) hosts_choose();
+        else if ((b & BTN_X) && U.host_sel >= 0 && U.host_sel < U.host_row_count && !U.host_rows[U.host_sel].app)
+            remove_host_confirm(U.host_rows[U.host_sel].i);
+        else if (b & BTN_B) U.dlg = DLG_NONE;
+        return true;
+    }
+    if (U.dlg == DLG_SAVE_GAMES) {
+        int dy = (b & BTN_DOWN ? 1 : 0) - (b & BTN_UP ? 1 : 0);
+        if (dy && U.save_game_count) U.save_game_sel = (U.save_game_sel + dy + U.save_game_count) % U.save_game_count;
+        if (U.save_game_sel < U.save_game_top) U.save_game_top = U.save_game_sel;
+        if (U.save_game_sel >= U.save_game_top + HOST_ROWS) U.save_game_top = U.save_game_sel - HOST_ROWS + 1;
+        if (b & BTN_A) saved_game_delete_confirm();
         else if (b & BTN_B) U.dlg = DLG_NONE;
         return true;
     }
@@ -1595,14 +2198,35 @@ bool ui_input(uint64_t b) {
         return true;
     }
     if (U.dlg == DLG_CONFIRM) {
-        if (b & BTN_A) run_action();
-        else if (b & BTN_B) {
-            bool back = U.act == ACT_SET_USER, back_hosts = U.act == ACT_ADD_HOST;   // back to the list
+        if (U.act == ACT_NUP_INSTALL && U.nup_older && (b & BTN_X)) {
+            U.allow_older = true;
+            run_action();
+        } else if (U.act == ACT_NUP_INSTALL && U.nup_older && (b & BTN_A)) {
+            U.dlg = DLG_NONE;
+            U.act = ACT_NONE;
+            U.nup_older = false;
+        } else if (U.act == ACT_DELETE_GAME && U.delete_game_has_saves && (b & BTN_X)) {
+            U.delete_game_save = true;
+            run_action();
+        } else if (U.act == ACT_REMOVE_HOST && U.delete_host_has_saves && (b & BTN_X)) {
+            U.delete_host_saves = true;
+            run_action();
+        } else if (b & BTN_A) {
+            if (U.act == ACT_DELETE_GAME) U.delete_game_save = false;
+            if (U.act == ACT_REMOVE_HOST) U.delete_host_saves = false;
+            run_action();
+        } else if (b & BTN_B) {
+            bool back = U.act == ACT_SET_USER;
+            bool back_hosts = U.act == ACT_ADD_HOST || U.act == ACT_REMOVE_HOST;
+            bool back_save_games = U.act == ACT_DELETE_SAVES && U.delete_saves_from_tab;
             int sel = U.host_sel, top = U.host_top;
             U.dlg = DLG_NONE;
             U.act = ACT_NONE;
+            U.nup_older = false;
+            U.allow_older = false;
             if (back) open_users_at(U.users[U.user_sel].hex);
             if (back_hosts) { open_hosts(); U.host_sel = sel; U.host_top = top; }
+            if (back_save_games) open_saved_games();
         }
         return true;
     }
@@ -1621,6 +2245,11 @@ bool ui_input(uint64_t b) {
     if (b & BTN_PLUS) return false;
     if (b & (BTN_L | BTN_ZL)) { U.tab = (U.tab + TAB_COUNT - 1) % TAB_COUNT; if (U.tab == TAB_LOG) load_log(); }
     if (b & (BTN_R | BTN_ZR)) { U.tab = (U.tab + 1) % TAB_COUNT; if (U.tab == TAB_LOG) load_log(); }
+    if (U.tab == TAB_LIBRARY && (b & (BTN_LEFT | BTN_RIGHT))) {
+        int direction = (b & BTN_RIGHT) ? 1 : -1;
+        set_library_sort((U.library_sort + SORT_COUNT + direction) % SORT_COUNT);
+        return true;
+    }
     int dy = (b & BTN_DOWN ? 1 : 0) - (b & BTN_UP ? 1 : 0);
     if (U.tab == TAB_LOG) {
         U.log_scroll -= dy * 3;
@@ -1637,10 +2266,15 @@ bool ui_input(uint64_t b) {
     }
     if (b & BTN_Y) reload();
     if (U.tab == TAB_LIBRARY && (b & BTN_A)) library_activate();
+    else if (U.tab == TAB_LIBRARY && (b & BTN_B)) open_game_menu();
     else if (U.tab == TAB_LIBRARY && (b & BTN_X)) library_compat();
     else if (U.tab == TAB_LIBRARY && (b & BTN_MINUS)) open_hosts();
     if (U.tab == TAB_CONVERT && (b & BTN_A) && U.nsp_count) convert_activate();
     if (U.tab == TAB_SAVES) {
+        if (b & BTN_B) {
+            open_saved_games();
+            return true;
+        }
         if ((b & BTN_X) && U.lib.play_user_has_save) {
             U.act = ACT_BACKUP;
             run_action();

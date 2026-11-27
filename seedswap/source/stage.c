@@ -129,11 +129,20 @@ bool host_npdm_valid(const uint8_t *npdm, size_t n) {
     return !memcmp(digest, HOST_MASKED, 32);
 }
 
-bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size_t game_size, uint8_t **out, char *err,
-                size_t errn) {
-    if (!host_npdm_valid(host, host_size) && !npdm_acid_signed(host, host_size))
-        return fail(err, errn, "The host's NPDM SeedSwap found is not signed by Nintendo.");
-    if (game_size < 0x20 || memcmp(game, "META", 4)) return fail(err, errn, "The game's main.npdm is damaged.");
+bool stage_npdm(const uint8_t *host, size_t host_size, const uint8_t *game, size_t game_size, bool host_verified,
+                bool switch2_edition, uint8_t **out, char *err, size_t errn) {
+    if (!host_verified && !host_npdm_valid(host, host_size) && !npdm_acid_signed(host, host_size))
+        return fail(err, errn, "The host's NPDM is not verified.");
+    if (!game || game_size < 0x80 || memcmp(game, "META", 4))
+        return fail(err, errn, "The game's main.npdm is damaged.");
+    uint64_t host_id = npdm_program(host, host_size), game_id = npdm_program(game, game_size);
+    if (!host_id || !game_id) return fail(err, errn, "The host or game's NPDM has an unsupported ACID layout.");
+    char target_why[160];
+    if (!npdm_target_for_host_ok(host, host_size, game, game_size, switch2_edition, target_why, sizeof(target_why))) {
+        char message[240];
+        snprintf(message, sizeof(message), "The game's main.npdm is not valid: %s.", target_why);
+        return fail(err, errn, message);
+    }
     uint8_t *n = malloc(host_size);
     if (!n) return fail(err, errn, "Not enough memory.");
     memcpy(n, host, host_size);
@@ -200,20 +209,32 @@ bool stage_image(const StageExefs *x, const uint8_t *npdm, size_t npdm_size, uin
 
 typedef struct {
     const uint8_t *aci, *acid;
-    uint32_t aci_size, acid_size;
+    uint32_t aci_size, acid_size, acid_header_off;
     const uint8_t *data;
     size_t size;
 } Npdm;
 
 static bool npdm_open(const uint8_t *d, size_t n, Npdm *x) {
-    if (n < 0x80 || memcmp(d, "META", 4)) return false;
+    if (!d || !x || n < 0x80 || memcmp(d, "META", 4)) return false;
     uint32_t a = rd32(d + 0x70), as = rd32(d + 0x74), b = rd32(d + 0x78), bs = rd32(d + 0x7c);
-    if ((uint64_t)a + as > n || (uint64_t)b + bs > n || as < 0x40 || bs < 0x240) return false;
+    if ((uint64_t)a + as > n || (uint64_t)b + bs > n || as < 0x40) return false;
     x->aci = d + a;
     x->aci_size = as;
     x->acid = d + b;
     x->acid_size = bs;
-    return !memcmp(x->aci, "ACI0", 4) && !memcmp(x->acid + 0x200, "ACID", 4);
+    x->data = d;
+    x->size = n;
+    if (memcmp(x->aci, "ACI0", 4)) return false;
+    uint32_t sig_size;
+    if (bs >= 0x240 && !memcmp(x->acid + 0x200, "ACID", 4)) {
+        x->acid_header_off = 0x200;
+        sig_size = 0x100;
+    } else if (bs >= 0x340 && !memcmp(x->acid + 0x300, "ACID", 4)) {
+        x->acid_header_off = 0x300;
+        sig_size = 0x180;
+    } else return false;
+    uint32_t signed_size = rd32(x->acid + x->acid_header_off + 4);
+    return signed_size >= sig_size + 0x40 && signed_size <= bs - sig_size;
 }
 
 static const uint8_t *region(const uint8_t *block, uint32_t block_size, uint32_t at, uint32_t *size) {
@@ -334,7 +355,7 @@ int stage_policy(const uint8_t *game, size_t game_size, const uint8_t *host, siz
         n = add_line(out, n, max, POLICY_WARNING, text);
     }
     // file-system rights
-    uint64_t host_fs = fs_flags(h.aci, h.aci_size, 0x20) & fs_flags(h.acid, h.acid_size, 0x220);
+    uint64_t host_fs = fs_flags(h.aci, h.aci_size, 0x20) & fs_flags(h.acid, h.acid_size, h.acid_header_off + 0x20);
     uint64_t game_fs = fs_flags(g.aci, g.aci_size, 0x20);
     for (int bit = 0; bit < 64; bit++) {
         if (!((game_fs & ~host_fs) >> bit & 1)) continue;

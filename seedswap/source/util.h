@@ -7,7 +7,7 @@
 #include "platform.h"
 
 #define SS_ROOT "/seedswap"
-#define OVERLAY_DIR "/ns2jb-modloader/contents/0100ee5021c9e000"
+#define OVERLAY_DIR "/ns2jb-modloader/contents/010042d022aea000"
 
 // progress callback: frac 0..1 (negative = indeterminate), short status text; return false to abort
 typedef bool (*ProgressFn)(float frac, const char *text);

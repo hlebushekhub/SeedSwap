@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 // SeedSwap platform backend for kaiHEN (libounce). Display: linear RGBA8888
 // framebuffer, double buffered. Files: the SD card and the Seedsow account
 // save through fsp-srv (HEN's FS proxy root, as mxdump/mxwrite use it).
@@ -9,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 #include <switch.h>
+#include <zlib.h>
 
 static Framebuffer g_fb;
 static Canvas g_canvas;
@@ -377,8 +378,158 @@ bool user_name(const Uid *uid, char *out, size_t n) {
     return ok && out[0];
 }
 
+static void normalize_nacp_titles(NacpStruct *nacp) {
+    static const size_t language_data_size = 0x3000;
+    static const size_t titles_format_offset = 0x3215;
+    static const size_t compressed_header_size = sizeof(uint16_t);
+    static const size_t decompressed_language_count = 32;
+    static const size_t legacy_language_count = 16;
+    _Static_assert(sizeof(NacpStruct) > 0x3215, "NACP title format byte must be present");
+    _Static_assert(sizeof(NacpLanguageEntry) * 16 == 0x3000, "NACP legacy language table size changed");
+
+    uint8_t *raw = (uint8_t *)nacp;
+    if (raw[titles_format_offset] != 1) return;
+
+    uint16_t compressed_size = 0;
+    memcpy(&compressed_size, raw, sizeof(compressed_size));
+    if (!compressed_size || compressed_size > language_data_size - compressed_header_size) {
+        return;
+        return;
+    }
+
+    NacpLanguageEntry *expanded = calloc(decompressed_language_count, sizeof(NacpLanguageEntry));
+    if (!expanded) return;
+
+    z_stream stream;
+    memset(&stream, 0, sizeof(stream));
+    if (inflateInit2(&stream, -15) != Z_OK) {
+        free(expanded);
+        return;
+        return;
+    }
+    stream.next_in = raw + compressed_header_size;
+    stream.avail_in = compressed_size;
+    stream.next_out = (Bytef *)expanded;
+    stream.avail_out = (uInt)(sizeof(NacpLanguageEntry) * decompressed_language_count);
+    int inflate_result = inflate(&stream, Z_FINISH);
+    inflateEnd(&stream);
+    if (inflate_result != Z_STREAM_END) {
+        free(expanded);
+        return;
+        return;
+    }
+
+    bool has_legacy = false;
+    for (size_t i = 0; i < legacy_language_count; i++) {
+        if (expanded[i].name[0]) { has_legacy = true; break; }
+    }
+    memset(raw, 0, language_data_size);
+    if (has_legacy) {
+        memcpy(raw, expanded, language_data_size);
+    } else {
+        for (size_t i = legacy_language_count; i < decompressed_language_count; i++) {
+            if (expanded[i].name[0]) {
+                memcpy(raw, &expanded[i], sizeof(NacpLanguageEntry));
+                break;
+            }
+        }
+    }
+    raw[titles_format_offset] = 0;
+    free(expanded);
+}
+
+static Result get_application_control_data(u64 app_id, NsApplicationControlData *cd, u64 *actual_size) {
+    Result rc = MAKERESULT(Module_Libnx, LibnxError_NotFound);
+    u64 size = 0;
+    if (hosversionAtLeast(19, 0, 0)) {
+        // The Switch 2-aware NS command is required on current firmware;
+        // the legacy nsGetApplicationControlData can return 0x5010 for titles.
+        for (u8 flag = 0; flag < 2; flag++) {
+            u32 unk = 0;
+            size = 0;
+            rc = nsGetApplicationControlData2(NsApplicationControlSource_Storage, app_id,
+                                               cd, sizeof(*cd), flag, 0, &size, &unk);
+            if (R_SUCCEEDED(rc) && size >= sizeof(cd->nacp)) break;
+        }
+    }
+    if (R_FAILED(rc) || size < sizeof(cd->nacp)) {
+        size = 0;
+        rc = nsGetApplicationControlData(NsApplicationControlSource_Storage, app_id,
+                                         cd, sizeof(*cd), &size);
+    }
+    if (R_FAILED(rc)) return rc;
+    if (size < sizeof(cd->nacp) || size > sizeof(*cd))
+        return MAKERESULT(Module_Libnx, LibnxError_BadInput);
+    *actual_size = size;
+    return 0;
+}
+
+bool app_icon(uint64_t application_id, void **data, size_t *size) {
+    if (!data || !size) return false;
+    *data = NULL;
+    *size = 0;
+    if (R_FAILED(nsInitialize())) return false;
+    NsApplicationControlData *cd = malloc(sizeof(*cd));
+    if (!cd) { nsExit(); return false; }
+    u64 actual = 0;
+    bool ok = R_SUCCEEDED(get_application_control_data(application_id, cd, &actual)) && actual > sizeof(cd->nacp);
+    const uint8_t *icon = (const uint8_t *)cd + sizeof(cd->nacp);
+    size_t bytes = ok ? (size_t)(actual - sizeof(cd->nacp)) : 0;
+    bool jpeg = bytes >= 2 && icon[0] == 0xff && icon[1] == 0xd8;
+    bool png = bytes >= 8 && icon[0] == 0x89 && icon[1] == 0x50 && icon[2] == 0x4e && icon[3] == 0x47;
+    if (!jpeg && !png) ok = false;
+    if (ok) {
+        void *copy = malloc(bytes);
+        if (!copy) ok = false;
+        else { memcpy(copy, icon, bytes); *data = copy; *size = bytes; }
+    }
+    free(cd);
+    nsExit();
+    return ok;
+}
+
+static bool get_application_program_id(u64 app_id, u64 *out_program_id) {
+    NsApplicationContentMetaStatus statuses[16];
+    s32 count = 0;
+    if (R_FAILED(nsListApplicationContentMetaStatus(app_id, 0, statuses, 16, &count)) || count <= 0)
+        return false;
+
+    for (s32 i = 0; i < count; i++) {
+        if (statuses[i].meta_type != NcmContentMetaType_Application &&
+            statuses[i].meta_type != NcmContentMetaType_Patch) continue;
+        NcmStorageId storage_id = (NcmStorageId)statuses[i].storageID;
+        if (storage_id != NcmStorageId_GameCard && storage_id != NcmStorageId_BuiltInUser &&
+            storage_id != NcmStorageId_SdCard) continue;
+
+        NcmContentMetaDatabase db = {0};
+        NcmContentStorage cs = {0};
+        if (R_FAILED(ncmOpenContentMetaDatabase(&db, storage_id))) continue;
+        if (R_FAILED(ncmOpenContentStorage(&cs, storage_id))) {
+            ncmContentMetaDatabaseClose(&db);
+            continue;
+        }
+
+        NcmContentMetaKey key = {0};
+        NcmContentId control_id = {0};
+        u64 program_id = 0;
+        bool ok = R_SUCCEEDED(ncmContentMetaDatabaseGetLatestContentMetaKey(&db, &key, app_id)) &&
+                  R_SUCCEEDED(ncmContentMetaDatabaseGetContentIdByType(&db, &control_id, &key,
+                                                                         NcmContentType_Control)) &&
+                  R_SUCCEEDED(ncmContentStorageGetProgramId(&cs, &program_id, &control_id,
+                                                            FsContentAttributes_All)) && program_id != 0;
+        ncmContentStorageClose(&cs);
+        ncmContentMetaDatabaseClose(&db);
+        if (ok) {
+            *out_program_id = program_id;
+            return true;
+        }
+    }
+    return false;
+}
+
 int apps_list(AppEntry *out, int max) {
     if (R_FAILED(nsInitialize())) return -1;
+    bool ncm_ok = R_SUCCEEDED(ncmInitialize());
     NsApplicationControlData *cd = malloc(sizeof(*cd));
     NsApplicationRecord recs[32];
     int n = 0;
@@ -387,25 +538,48 @@ int apps_list(AppEntry *out, int max) {
         if (R_FAILED(nsListApplicationRecord(recs, 32, offset, &got)) || got <= 0) break;
         for (s32 i = 0; i < got && n < max; i++) {
             AppEntry *e = &out[n++];
-            e->id = recs[i].application_id;
+            e->application_id = recs[i].application_id;
+            e->id = e->application_id; // fallback for titles whose control metadata cannot be read
             e->name[0] = 0;
             e->platform = -1;
-            NsApplicationDeliveryInfo di;   // its platform: Switch 1 (0) or Switch 2
+
+            NsApplicationDeliveryInfo di;
             s32 total = 0;
             memset(&di, 0, sizeof(di));
-            if (R_SUCCEEDED(nsGetApplicationDeliveryInfo(&di, 1, e->id, 0, &total)) && total >= 1)
+            if (R_SUCCEEDED(nsGetApplicationDeliveryInfo(&di, 1, e->application_id, 0, &total)) && total >= 1)
                 e->platform = di.data.platform;
+
+            if (ncm_ok) {
+                u64 program_id = 0;
+                if (get_application_program_id(e->application_id, &program_id)) e->id = program_id;
+            }
+
             u64 size = 0;
-            if (R_FAILED(nsGetApplicationControlData(NsApplicationControlSource_Storage, e->id, cd, sizeof(*cd), &size)))
-                continue;
-            NacpLanguageEntry *le = NULL;   // the system language's, else another that has a name
-            if (R_SUCCEEDED(nacpGetLanguageEntry(&cd->nacp, &le)) && le)
-                snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(le->name), le->name);
+            if (cd && R_SUCCEEDED(get_application_control_data(e->application_id, cd, &size))) {
+                normalize_nacp_titles(&cd->nacp);
+                NacpLanguageEntry *le = NULL;
+                if (R_SUCCEEDED(nacpGetLanguageEntry(&cd->nacp, &le)) && le && le->name[0]) {
+                    snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(le->name), le->name);
+                } else if (R_SUCCEEDED(nsGetApplicationDesiredLanguage(&cd->nacp, &le)) && le && le->name[0]) {
+                    snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(le->name), le->name);
+                } else {
+                    for (size_t lang = 0; lang < 16; lang++) {
+                        le = &((NacpLanguageEntry *)&cd->nacp)[lang];
+                        if (le->name[0]) {
+                            snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(le->name), le->name);
+                            break;
+                        }
+                    }
+                }
+            } else {
+                e->name[0] = 0;
+            }
         }
         offset += got;
         if (got < 32) break;
     }
     free(cd);
+    if (ncm_ok) ncmExit();
     nsExit();
     return n;
 }

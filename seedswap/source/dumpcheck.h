@@ -15,7 +15,9 @@
 
 // RSA-2048 with e = 65537, EMSA-PSS with SHA-256 and MGF1-SHA-256 (any salt length).
 bool rsa2048_pss_sha256_verify(const uint8_t modulus[256], const uint8_t signature[256], const uint8_t *msg, size_t n);
-// The same over a SHA-256 the caller already has (the code verification data Loader checks).
+// RSA-3072 with e = 65537, EMSA-PSS with SHA-256 and MGF1-SHA-256 (any salt length).
+bool rsa3072_pss_sha256_verify(const uint8_t modulus[384], const uint8_t signature[384], const uint8_t *msg, size_t n);
+bool rsa3072_pss_sha256_verify_digest(const uint8_t modulus[384], const uint8_t signature[384], const uint8_t mhash[32]);// The same over a SHA-256 the caller already has (the code verification data Loader checks).
 bool rsa2048_pss_sha256_verify_digest(const uint8_t modulus[256], const uint8_t signature[256], const uint8_t mhash[32]);
 // header: the first 0xC00 bytes of an NCA, decrypted. Cartridge dumps (distribution flag flipped
 // when converted to .nsp) count as signed.

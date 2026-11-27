@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 // Host titles: see hosts.h and DESIGN.md "Hosts".
 #include "hosts.h"
 
@@ -81,17 +81,30 @@ void hosts_hex(uint64_t id, char out[17]) { snprintf(out, 17, "%016llx", (unsign
 typedef struct {
     const uint8_t *aci, *acid;
     uint32_t aci_size, acid_size;
+    uint32_t acid_header_off, signature_size;
+    bool switch2;
 } NpdmView;
 
 static bool npdm_view(const uint8_t *d, size_t n, NpdmView *v) {
-    if (!d || n < 0x80 || memcmp(d, "META", 4)) return false;
+    if (!d || !v || n < 0x80 || memcmp(d, "META", 4)) return false;
     uint32_t a = rd32(d + 0x70), as = rd32(d + 0x74), b = rd32(d + 0x78), bs = rd32(d + 0x7c);
-    if ((uint64_t)a + as > n || (uint64_t)b + bs > n || as < 0x40 || bs < 0x240) return false;
+    if ((uint64_t)a + as > n || (uint64_t)b + bs > n || as < 0x40) return false;
     v->aci = d + a;
     v->aci_size = as;
     v->acid = d + b;
     v->acid_size = bs;
-    return !memcmp(v->aci, "ACI0", 4) && !memcmp(v->acid + 0x200, "ACID", 4);
+    if (memcmp(v->aci, "ACI0", 4)) return false;
+    if (bs >= 0x240 && !memcmp(v->acid + 0x200, "ACID", 4)) {
+        v->acid_header_off = 0x200;
+        v->signature_size = 0x100;
+        v->switch2 = false;
+    } else if (bs >= 0x340 && !memcmp(v->acid + 0x300, "ACID", 4)) {
+        v->acid_header_off = 0x300;
+        v->signature_size = 0x180;
+        v->switch2 = true;
+    } else return false;
+    uint32_t signed_size = rd32(v->acid + v->acid_header_off + 4);
+    return signed_size >= v->signature_size + 0x40 && signed_size <= bs - v->signature_size;
 }
 
 uint64_t npdm_program(const uint8_t *npdm, size_t n) {
@@ -99,44 +112,166 @@ uint64_t npdm_program(const uint8_t *npdm, size_t n) {
     return npdm_view(npdm, n, &v) ? rd64(v.aci + 0x10) : 0;
 }
 
+static bool npdm_s2_acid_modulus(uint32_t gen, uint8_t modulus[384]) {
+    if (gen > 0xff) return false;
+    static const char *paths[] = {"/switch/prod.keys", SS_ROOT "/prod.keys"};
+    char keyname[64];
+    snprintf(keyname, sizeof(keyname), "acid_sign_key_%02x_modulus", gen);
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        char *keys = read_text(VFS_SD, paths[i], 256 * 1024);
+        if (!keys) continue;
+        bool ok = keys_get(keys, keyname, modulus, 384);
+        if (!ok && gen == 0) ok = keys_get(keys, "acid_sign_key_modulus", modulus, 384);
+        memset(keys, 0, strlen(keys));
+        free(keys);
+        if (ok) return true;  // try both key files: /switch/prod.keys may belong to Switch 1
+    }
+    app_log("native Switch 2 ACID: no 384-byte %s in /switch/prod.keys or " SS_ROOT "/prod.keys", keyname);
+    return false;
+}
+
 bool npdm_acid_signed(const uint8_t *npdm, size_t n) {
     NpdmView v;
     if (!npdm_view(npdm, n, &v)) return false;
-    uint32_t gen = rd32(npdm + 4), signed_size = rd32(v.acid + 0x204);
-    if (gen >= 2 || signed_size < 0x100 || signed_size > v.acid_size - 0x100) return false;
+    uint32_t gen = rd32(npdm + 4);
+    uint32_t signed_size = rd32(v.acid + v.acid_header_off + 4);
+    if (v.switch2) {
+        uint8_t modulus[384];
+        if (!npdm_s2_acid_modulus(gen, modulus)) return false;
+        bool ok = rsa3072_pss_sha256_verify(modulus, v.acid, v.acid + 0x180, signed_size);
+        memset(modulus, 0, sizeof(modulus));
+        return ok;
+    }
+    if (gen >= 2) return false;
     return rsa2048_pss_sha256_verify(ACID_MODULI[gen], v.acid, v.acid + 0x100, signed_size);
 }
 
 bool npdm_code_info_ok(const uint8_t *npdm, size_t n, const uint8_t *info, size_t in) {
     NpdmView v;
-    if (!npdm_view(npdm, n, &v) || !info || in < 0x1a1 || info[0x1a0] != 1) return false;
+    if (!npdm_view(npdm, n, &v) || !info || in < 0x1a4 || info[0x1a0] != 1) return false;
+    if (v.switch2) return rsa3072_pss_sha256_verify_digest(v.acid + 0x180, info, info + 0x180);
     return rsa2048_pss_sha256_verify_digest(v.acid + 0x100, info, info + 0x180);
 }
 
 bool npdm_host_ok(const uint8_t *npdm, size_t n, uint64_t id, const uint8_t *info, size_t in, char *why, size_t whyn) {
     NpdmView v;
     char text[160];
-    if (!npdm_view(npdm, n, &v)) return say(why, whyn, "not an NPDM");
+    if (!npdm_view(npdm, n, &v)) return say(why, whyn, "not a supported Switch NPDM");
     if (rd64(v.aci + 0x10) != id) {
         snprintf(text, sizeof(text), "it names %016llx", (unsigned long long)rd64(v.aci + 0x10));
         return say(why, whyn, text);
     }
-    if (!npdm_acid_signed(npdm, n)) return say(why, whyn, "its ACID signature does not check out");
-    if (id < rd64(v.acid + 0x210) || id > rd64(v.acid + 0x218)) return say(why, whyn, "its ACID does not allow it");
-    if (info && !npdm_code_info_ok(npdm, n, info, in)) return say(why, whyn, "its code data does not verify under it");
+    if (!npdm_acid_signed(npdm, n)) return say(why, whyn, v.switch2 ? "its Switch 2 ACID RSA-3072 signature does not check out (or the matching public key is missing from prod.keys)" : "its ACID signature does not check out");
+    uint64_t id_min = rd64(v.acid + v.acid_header_off + 0x10);
+    uint64_t id_max = rd64(v.acid + v.acid_header_off + 0x18);
+    if (id < id_min || id > id_max) return say(why, whyn, "its ACID does not allow it");
+    if (info && !npdm_code_info_ok(npdm, n, info, in)) return say(why, whyn, "its code data does not verify under its ACID public key");
     return true;
 }
 
-bool npdm_for_game(const uint8_t *host, size_t hn, const uint8_t *game, size_t gn, uint8_t **out) {
-    if (hn < 0x80 || gn < 0x20 || memcmp(game, "META", 4)) return false;
+// A loader capture is the running title's own main.npdm plus the CodeInfo the system handed
+// Loader. Switch 2's ACID key is not necessarily present in an older Switch 1 prod.keys file;
+// when it is absent, trust only this loader-produced capture, while still checking its ID/range
+// and the independently verifiable CodeInfo signature. The console's loader is the final ACID
+// signature verifier when this NPDM is used to launch the host.
+static bool npdm_host_capture_ok(const uint8_t *npdm, size_t n, uint64_t id, const uint8_t *info, size_t in,
+                                 char *why, size_t whyn) {
+    NpdmView v;
+    char text[160];
+    if (!npdm_view(npdm, n, &v)) return say(why, whyn, "not a supported Switch NPDM");
+    if (rd64(v.aci + 0x10) != id) {
+        snprintf(text, sizeof(text), "it names %016llx", (unsigned long long)rd64(v.aci + 0x10));
+        return say(why, whyn, text);
+    }
+    if (!v.switch2) return npdm_host_ok(npdm, n, id, info, in, why, whyn);
+    uint64_t id_min = rd64(v.acid + v.acid_header_off + 0x10);
+    uint64_t id_max = rd64(v.acid + v.acid_header_off + 0x18);
+    if (id_min > id_max || id < id_min || id > id_max) return say(why, whyn, "its ACID does not allow it");
+    if (!info || !npdm_code_info_ok(npdm, n, info, in))
+        return say(why, whyn, "its loader CodeInfo does not verify under the ACID public key");
+    uint32_t gen = rd32(npdm + 4);
+    if (gen > 0xff) return say(why, whyn, "unsupported Switch 2 ACID key generation");
+    uint8_t modulus[384];
+    if (npdm_s2_acid_modulus(gen, modulus)) {
+        uint32_t signed_size = rd32(v.acid + v.acid_header_off + 4);
+        bool signed_ok = rsa3072_pss_sha256_verify(modulus, v.acid, v.acid + 0x180, signed_size);
+        memset(modulus, 0, sizeof(modulus));
+        if (!signed_ok) return say(why, whyn, "its Switch 2 ACID RSA-3072 signature is invalid");
+    } else {
+        app_log("host %016llx: accepted loader capture; Switch 2 ACID signature will be checked by the console loader",
+                (unsigned long long)id);
+    }
+    return true;
+}
+
+// The target NPDM contributes only process fields (META 0x0c-0x20); the host's signed ACID stays
+// intact. A verified Switch 2 Edition may bridge a Switch 1 base NPDM to a native Switch 2 Host.
+bool npdm_target_for_host_ok(const uint8_t *host, size_t hn, const uint8_t *target, size_t tn, bool switch2_edition,
+                             char *why, size_t whyn) {
+    NpdmView h, t;
+    if (!npdm_view(host, hn, &h) || !npdm_view(target, tn, &t))
+        return say(why, whyn, "the host or target is not a supported Switch NPDM");
+    uint64_t host_id = rd64(h.aci + 0x10), target_id = rd64(t.aci + 0x10);
+    if (!host_id || !target_id) return say(why, whyn, "the host or target has no program ID");
+    bool s2_edition_bridge = switch2_edition && h.switch2 && !t.switch2;
+    if (h.switch2 != t.switch2 && !s2_edition_bridge)
+        return say(why, whyn, "platform mismatch: this Host needs a native target, or a package explicitly verified as a Switch 2 Edition");
+    if (s2_edition_bridge)
+        app_log("Switch 2 Edition %016llx: allowing its signed Switch 1 base NPDM under native Switch 2 Host %016llx",
+                (unsigned long long)target_id, (unsigned long long)host_id);
+    uint64_t host_min = rd64(h.acid + h.acid_header_off + 0x10);
+    uint64_t host_max = rd64(h.acid + h.acid_header_off + 0x18);
+    if (host_min > host_max || host_id < host_min || host_id > host_max)
+        return say(why, whyn, "the host's ACID does not allow its own program ID");
+    uint64_t target_min = rd64(t.acid + t.acid_header_off + 0x10);
+    uint64_t target_max = rd64(t.acid + t.acid_header_off + 0x18);
+    if (target_min > target_max || target_id < target_min || target_id > target_max)
+        return say(why, whyn, "the target's ACID does not allow its own program ID");
+    if (!t.switch2) {
+        if (!npdm_acid_signed(target, tn)) return say(why, whyn, "the target's ACID signature does not check out");
+    } else {
+        uint32_t gen = rd32(target + 4);
+        if (gen > 0xff) return say(why, whyn, "unsupported Switch 2 target ACID key generation");
+        uint8_t modulus[384];
+        if (npdm_s2_acid_modulus(gen, modulus)) {
+            uint32_t signed_size = rd32(t.acid + t.acid_header_off + 4);
+            bool signed_ok = rsa3072_pss_sha256_verify(modulus, t.acid, t.acid + 0x180, signed_size);
+            memset(modulus, 0, sizeof(modulus));
+            if (!signed_ok) return say(why, whyn, "the target's Switch 2 ACID RSA-3072 signature is invalid");
+        } else {
+            app_log("target %016llx: Switch 2 ACID signature not independently checked; using the user's local dump",
+                    (unsigned long long)target_id);
+        }
+    }
+    return true;
+}
+
+bool npdm_for_game(const uint8_t *host, size_t hn, const uint8_t *game, size_t gn, bool switch2_edition,
+                   const uint8_t *identity_npdm, size_t identity_n, uint8_t **out, char *why, size_t whyn) {
+    if (why && whyn) why[0] = 0;
+    if (!out) return say(why, whyn, "no output buffer");
+    NpdmView current;
+    if (!npdm_view(game, gn, &current)) return say(why, whyn, "the current code image has an invalid main.npdm");
+    const uint8_t *check_npdm = identity_npdm && identity_n ? identity_npdm : game;
+    size_t check_n = identity_npdm && identity_n ? identity_n : gn;
+    if (identity_npdm && identity_n) {
+        NpdmView original;
+        if (!npdm_view(identity_npdm, identity_n, &original))
+            return say(why, whyn, "the preserved original Switch 2 Edition NPDM is invalid");
+        for (int i = 0; i < 4; i++) {
+            size_t start = META_FIELDS[i][0], end = META_FIELDS[i][1];
+            if (end > gn || end > identity_n || memcmp(game + start, identity_npdm + start, end - start))
+                return say(why, whyn, "the current process fields do not match the preserved original NPDM");
+        }
+    }
+    if (!npdm_target_for_host_ok(host, hn, check_npdm, check_n, switch2_edition, why, whyn)) return false;
     uint8_t *d = malloc(hn);
-    if (!d) return false;
+    if (!d) return say(why, whyn, "not enough memory");
     memcpy(d, host, hn);
     for (int i = 0; i < 4; i++) memcpy(d + META_FIELDS[i][0], game + META_FIELDS[i][0], META_FIELDS[i][1] - META_FIELDS[i][0]);
     *out = d;
     return true;
 }
-
 // ---- files
 
 static bool write_file(const char *path, const void *data, size_t n) {
@@ -164,6 +299,7 @@ static bool exists(const char *path) {
 static void host_init(Host *h, uint64_t id) {
     memset(h, 0, sizeof(*h));
     h->id = id;
+    h->application_id = id;
     char hex[17];
     hosts_hex(id, hex);
     memcpy(h->hex, hex, sizeof(hex));
@@ -184,27 +320,45 @@ int hosts_find(const HostSet *s, uint64_t id) {
     return -1;
 }
 
+static bool seedsow_npdm(uint8_t **out, size_t *n);
+
 static void host_name(Host *h, AppEntry *apps, int *napps) {
     char p[96];
     snprintf(p, sizeof(p), HOSTS_DIR "/%s/host.ini", h->hex);
     char *ini = read_text(VFS_SD, p, 4096);
-    if (ini) ini_get(ini, "name", h->name, sizeof(h->name));
+    if (ini) {
+        ini_get(ini, "name", h->name, sizeof(h->name));
+        char app_hex[32] = "";
+        uint64_t application_id = 0;
+        if (ini_get(ini, "application_id", app_hex, sizeof(app_hex)) && parse_id(app_hex, &application_id))
+            h->application_id = application_id;
+    }
     free(ini);
-    if (h->name[0]) return;
-    if (h->id == SEEDSOW_TITLE) { snprintf(h->name, sizeof(h->name), "Seedsow Lullaby"); return; }
-    if (*napps < 0) *napps = apps_list(apps, 256);
-    for (int i = 0; i < *napps; i++)
-        if (apps[i].id == h->id && apps[i].name[0]) {
-            snprintf(h->name, sizeof(h->name), "%s", apps[i].name);
-            char text[160];
-            snprintf(text, sizeof(text), "name=%s\n", h->name);
-            snprintf(p, sizeof(p), HOSTS_DIR "/%s", h->hex);
-            mkdirs(VFS_SD, p);
-            snprintf(p, sizeof(p), HOSTS_DIR "/%s/host.ini", h->hex);
-            write_text(VFS_SD, p, text);
+
+    if (h->id == SEEDSOW_TITLE) {
+        h->application_id = SEEDSOW_TITLE;
+        if (!h->name[0] || !strcmp(h->name, h->hex))
+            snprintf(h->name, sizeof(h->name), "Seedsow Lullaby Demo");
+        return;
+    }
+
+    // Older registrations may have saved the hexadecimal ID as the display name.
+    // Treat that value as missing metadata and resolve it from the installed title table.
+    bool placeholder_name = !h->name[0] || !strcmp(h->name, h->hex);
+    if (placeholder_name || h->application_id == h->id) {
+        if (*napps < 0) *napps = apps_list(apps, INSTALLED_APPS_MAX);
+        for (int i = 0; i < *napps; i++) {
+            if (apps[i].id != h->id && apps[i].application_id != h->id &&
+                apps[i].id != h->application_id) continue;
+            if (apps[i].application_id) h->application_id = apps[i].application_id;
+            if (placeholder_name && apps[i].name[0])
+                snprintf(h->name, sizeof(h->name), "%s", apps[i].name);
             return;
         }
-    snprintf(h->name, sizeof(h->name), "%s", h->hex);
+    }
+
+    if (!h->application_id) h->application_id = h->id;
+    if (!h->name[0]) snprintf(h->name, sizeof(h->name), "%s", h->hex);
 }
 
 void hosts_load(HostSet *s) {
@@ -231,17 +385,17 @@ void hosts_load(HostSet *s) {
         free(ini);
     }
     if (!s->count) host_init(&s->list[s->count++], SEEDSOW_TITLE);
-    AppEntry *apps = malloc(256 * sizeof(AppEntry));
+    AppEntry *apps = malloc(INSTALLED_APPS_MAX * sizeof(AppEntry));
     int napps = -1;
     char p[96];
     for (int i = 0; i < s->count; i++) {
         Host *h = &s->list[i];
         if (apps) host_name(h, apps, &napps);
-        else snprintf(h->name, sizeof(h->name), "%s", h->id == SEEDSOW_TITLE ? "Seedsow Lullaby" : h->hex);
+        else snprintf(h->name, sizeof(h->name), "%s", h->id == SEEDSOW_TITLE ? "Seedsow Lullaby Demo" : h->hex);
         char q[96];
         snprintf(p, sizeof(p), HOSTS_DIR "/%s/main.npdm", h->hex);
         snprintf(q, sizeof(q), HOSTS_DIR "/%s/codeinfo.bin", h->hex);
-        h->npdm = (exists(p) && exists(q)) || (h->id == SEEDSOW_TITLE && (exists(p) || exists(LEGACY_HOST_NPDM)));
+        h->npdm = (exists(p) && exists(q)) || (h->id == SEEDSOW_TITLE && (exists(p) || seedsow_npdm(NULL, NULL)));
     }
     free(apps);
 }
@@ -261,16 +415,32 @@ static bool npdm_in_image(const char *path, uint8_t **out, size_t *n) {
     return false;
 }
 
+static bool host_source_is_loader_capture(const char *from, const char *hex) {
+    if (!from || !from[0]) return false;
+    char expected[96];
+    snprintf(expected, sizeof(expected), "/ns2jb-modloader/hosts/%s.bin", hex);
+    if (!strcmp(from, expected)) return true;
+    size_t n = strlen(from);
+    return !strncmp(from, "onconsole-", 10) && n > 14 && !strcmp(from + n - 4, ".log");
+}
+
 bool hosts_npdm(const Host *h, uint8_t **out, size_t *n, char *err, size_t errn) {
-    char p[128], why[120], text[320];
+    char p[128], why[120], text[320], from[256] = "";
     void *npdm = NULL, *info = NULL;
     size_t nn = 0, in = 0;
     snprintf(p, sizeof(p), HOSTS_DIR "/%s/main.npdm", h->hex);
     if (read_blob(VFS_SD, p, 0x10000, &npdm, &nn)) {
         snprintf(p, sizeof(p), HOSTS_DIR "/%s/codeinfo.bin", h->hex);
         bool have_info = read_blob(VFS_SD, p, 0x1000, &info, &in);
-        bool ok = npdm_host_ok(npdm, nn, h->id, have_info ? info : NULL, in, why, sizeof(why)) &&
-                  (have_info || (h->id == SEEDSOW_TITLE && host_npdm_valid(npdm, nn)));
+        snprintf(p, sizeof(p), HOSTS_DIR "/%s/host.ini", h->hex);
+        char *meta = read_text(VFS_SD, p, 4096);
+        if (meta) ini_get(meta, "npdm_from", from, sizeof(from));
+        free(meta);
+        bool loader_capture = host_source_is_loader_capture(from, h->hex);
+        bool ok = have_info
+                      ? (loader_capture ? npdm_host_capture_ok(npdm, nn, h->id, info, in, why, sizeof(why))
+                                        : npdm_host_ok(npdm, nn, h->id, info, in, why, sizeof(why)))
+                      : (h->id == SEEDSOW_TITLE && host_npdm_valid(npdm, nn));
         free(info);
         if (ok) {
             *out = npdm;
@@ -278,40 +448,51 @@ bool hosts_npdm(const Host *h, uint8_t **out, size_t *n, char *err, size_t errn)
             return true;
         }
         free(npdm);
-        app_log("host %s: the NPDM in " HOSTS_DIR " is not used: %s", h->hex, have_info ? why : "no code data with it");
+        app_log("host %s: the NPDM in " HOSTS_DIR " is not used: %s", h->hex,
+                have_info ? why : "no code data with it");
     }
-    if (h->id != SEEDSOW_TITLE) {
-        snprintf(text, sizeof(text), "%s's permissions aren't known yet. Start it once with this loader, restart, run the "
-                 "launcher (A) and open SeedSwap again.", h->name);
-        return say(err, errn, text);
-    }
-    // Seedsow: the file older versions kept, else any game image built for it
-    if (read_blob(VFS_SD, LEGACY_HOST_NPDM, 0x10000, &npdm, &nn) && host_npdm_valid(npdm, nn)) {
-        *out = npdm;
-        *n = nn;
-        return true;
-    }
-    free(npdm);
-    bool found = npdm_in_image("/ns2jb-modloader/contents/0100ee5021c9e000/exefs.nsp", out, n);
-    VfsEntry *e = NULL;
-    int count = 0;
-    static const char *NAMES[] = {"exefs.nsp", "exefs-nocompat.nsp", "exefs-nodlc.nsp"};
-    if (!found && vfs_list(VFS_SD, SS_ROOT "/games", &e, &count) == 0) {
-        for (int i = 0; !found && i < count; i++)
-            for (int k = 0; !found && e[i].is_dir && k < 3; k++) {
-                snprintf(text, sizeof(text), SS_ROOT "/games/%s/%s", e[i].name, NAMES[k]);
-                found = npdm_in_image(text, out, n);
-            }
-        free(e);
-    }
-    if (!found)
-        return say(err, errn, "Seedsow's main.npdm wasn't found. Copy it to SD:/seedswap/system/seedsow-main.npdm, or add "
-                   "one game from the PC first.");
-    mkdirs(VFS_SD, SS_ROOT "/system");
-    write_file(LEGACY_HOST_NPDM, *out, *n);
-    return true;
+    if (h->id == SEEDSOW_TITLE && seedsow_npdm(out, n)) return true;
+    // Seedsow Demo too: a card without the PC's files learns its NPDM from the loader like any other host
+    snprintf(text, sizeof(text), "%s's permissions aren't known yet. Start it once with this loader, restart, run the "
+             "launcher (A) and open SeedSwap again.", h->name);
+    return say(err, errn, text);
 }
 
+// Seedsow Demo's NPDM from before hosts had folders: the file older versions kept, else any game image
+// built for it (then kept in that file). out NULL: only whether there is one.
+static bool seedsow_npdm(uint8_t **out, size_t *n) {
+    void *legacy = NULL;
+    uint8_t *npdm = NULL;
+    size_t nn = 0;
+    if (read_blob(VFS_SD, LEGACY_HOST_NPDM, 0x10000, &legacy, &nn) && host_npdm_valid(legacy, nn)) {
+        npdm = legacy;
+    } else {
+        free(legacy);
+        bool found = npdm_in_image(OVERLAY_DIR "/exefs.nsp", &npdm, &nn);
+        VfsEntry *e = NULL;
+        int count = 0;
+        static const char *NAMES[] = {"exefs.nsp", "exefs-nocompat.nsp", "exefs-nodlc.nsp"};
+        char p[320];
+        if (!found && vfs_list(VFS_SD, SS_ROOT "/games", &e, &count) == 0) {
+            for (int i = 0; !found && i < count; i++)
+                for (int k = 0; !found && e[i].is_dir && k < 3; k++) {
+                    snprintf(p, sizeof(p), SS_ROOT "/games/%s/%s", e[i].name, NAMES[k]);
+                    found = npdm_in_image(p, &npdm, &nn);
+                }
+            free(e);
+        }
+        if (!found) return false;
+        mkdirs(VFS_SD, SS_ROOT "/system");
+        write_file(LEGACY_HOST_NPDM, npdm, nn);
+    }
+    if (out) {
+        *out = npdm;
+        *n = nn;
+    } else {
+        free(npdm);
+    }
+    return true;
+}
 // ---- loader reports
 
 #define PROBE_NPDM_MAX 0x2000
@@ -456,9 +637,12 @@ static bool store_host(Host *host, const uint8_t *npdm, size_t nn, const uint8_t
 static void host_file_path(const Host *h, char *out, size_t n) { snprintf(out, n, HOST_FILES_DIR "/%s.bin", h->hex); }
 
 bool hosts_request(const Host *h) {
-    if (h->npdm || h->id == SEEDSOW_TITLE) return true;
     char p[96];
     host_file_path(h, p, sizeof(p));
+    if (h->npdm) {
+        if (exists(p)) vfs_delete(VFS_SD, p);   // known another way since it was made (Seedsow's old sources)
+        return true;
+    }
     if (exists(p)) return true;
     mkdirs(VFS_SD, HOST_FILES_DIR);
     uint8_t *zero = calloc(1, HOST_FILE_BYTES);
@@ -483,7 +667,7 @@ static bool import_host_file(Host *h) {
         char why[120] = "";
         if (rd32(b + 4) != 1 || rd64(b + 8) != h->id || nn > 0x2000 || in > 0x400 || 0x20 + (size_t)nn + in > n)
             snprintf(why, sizeof(why), "its header doesn't fit");
-        else if (npdm_host_ok(b + 0x20, nn, h->id, b + 0x20 + nn, in, why, sizeof(why)))
+        else if (npdm_host_capture_ok(b + 0x20, nn, h->id, b + 0x20 + nn, in, why, sizeof(why)))
             done = store_host(h, b + 0x20, nn, b + 0x20 + nn, in, p);
         if (why[0]) app_log("host %s: the data in %s is not used: %s", h->hex, p, why);
         if (done) vfs_delete(VFS_SD, p);
@@ -525,7 +709,7 @@ int hosts_import(HostSet *s) {
                 app_log("host %s: the rows in %s are incomplete or disagree", host->hex, e[i].name);
                 continue;
             }
-            if (!npdm_host_ok(npdm, nn, host->id, info, in, why, sizeof(why))) {
+            if (!npdm_host_capture_ok(npdm, nn, host->id, info, in, why, sizeof(why))) {
                 app_log("host %s: the NPDM in %s is not used: %s", host->hex, e[i].name, why);
                 continue;
             }
@@ -605,7 +789,7 @@ static bool zero_tail(VfsFile *f, uint64_t from, uint64_t to) {
     return true;
 }
 
-bool exefs_rehost(const char *path, const uint8_t *host_npdm, size_t hn, bool *changed, ProgressFn cb, char *err,
+bool exefs_rehost(const char *path, const uint8_t *host_npdm, size_t hn, bool switch2_edition, const uint8_t *identity_npdm, size_t identity_n, bool *changed, ProgressFn cb, char *err,
                   size_t errn) {
     *changed = false;
     char text[400], tmp[300];
@@ -620,8 +804,12 @@ bool exefs_rehost(const char *path, const uint8_t *host_npdm, size_t hn, bool *c
     VfsFile *o = NULL;
     bool ok = false;
     if (!cur) { say(err, errn, "The game's code image has no readable main.npdm."); goto done; }
-    if (!npdm_for_game(host_npdm, hn, cur, (size_t)x.e[ni].size, &npdm)) {
-        say(err, errn, "The game's main.npdm is damaged.");
+    char npdm_why[160] = "";
+    if (!npdm_for_game(host_npdm, hn, cur, (size_t)x.e[ni].size, switch2_edition, identity_npdm, identity_n,
+                       &npdm, npdm_why, sizeof(npdm_why))) {
+        snprintf(text, sizeof(text), "The game's main.npdm is not compatible with this Host: %s",
+                 npdm_why[0] ? npdm_why : "NPDM validation failed");
+        say(err, errn, text);
         goto done;
     }
     if (x.e[ni].size == hn && !memcmp(cur, npdm, hn)) { ok = true; goto done; }   // already the host's
@@ -897,6 +1085,85 @@ done:
     return ok;
 }
 
+
+bool hostimg_release(const char *install_dir, uint64_t host, const char *backup_dir, uint64_t *spare_out,
+                     char *err, size_t errn) {
+    char p[3][160], old[17], fresh[17], line[32];
+    static const char *NAMES[3] = {"context.bin", "image.lua", "hosts.ini"};
+    for (int i = 0; i < 3; i++) snprintf(p[i], sizeof(p[i]), "%s/%s", install_dir, NAMES[i]);
+    hosts_hex(host, old);
+    char *ini = read_text(VFS_SD, p[2], 16384), *lua = NULL, *ini2 = NULL, *lua2 = NULL;
+    uint8_t *ctx = NULL;
+    size_t cn = 0;
+    bool ok = false;
+    uint64_t fresh_id = 0;
+    if (!ini) { say(err, errn, "The install image has no host slots (hosts.ini)."); goto done; }
+    snprintf(line, sizeof(line), "host=%s", old);
+    char *at = strstr(ini, line);
+    if (!at || (at != ini && at[-1] != '\n') ||
+        (at[strlen(line)] != '\n' && at[strlen(line)] != '\r' && at[strlen(line)])) {
+        say(err, errn, "That title is not registered as a donor.");
+        goto done;
+    }
+    int64_t cids = ini_get_i64(ini, "context_ids", -1), lids = ini_get_i64(ini, "image_ids", -1);
+    lua = read_text(VFS_SD, p[1], 1u << 20);
+    if (!read_blob(VFS_SD, p[0], 1u << 20, (void **)&ctx, &cn) || !lua) {
+        say(err, errn, "The install image can't be read.");
+        goto done;
+    }
+    uint8_t oldq[8], freshq[8];
+    wr64(oldq, host);
+    if (cids <= 0 || lids <= 0 || count_in(ctx, cn, old, 16) != cids ||
+        count_in((const uint8_t *)lua, strlen(lua), old, 16) != lids || count_in(ctx, cn, oldq, 8) != 1) {
+        say(err, errn, "The install image does not look as hosts.ini says. Build it again on the PC.");
+        goto done;
+    }
+    size_t sha_at, adler_at, adler_len;
+    if (!context_matches(lua, ctx, cn, &sha_at, &adler_at, &adler_len)) {
+        say(err, errn, "image.lua does not match context.bin. Build the image again on the PC.");
+        goto done;
+    }
+    // Reuse a reserved, unused Switch 1-family ID for the freed slot. It need not be the
+    // original placeholder: the loader only requires a unique aligned program ID in all three files.
+    for (int i = 0; i < HOST_SPARES_MAX + HOSTS_MAX + 16; i++) {
+        uint64_t candidate = 0x01ffffffffff0000ULL + ((uint64_t)i << 12);
+        char candidate_host[32], candidate_spare[32];
+        hosts_hex(candidate, fresh);
+        snprintf(candidate_host, sizeof(candidate_host), "host=%s", fresh);
+        snprintf(candidate_spare, sizeof(candidate_spare), "spare=%s", fresh);
+        if (strstr(ini, candidate_host) || strstr(ini, candidate_spare)) continue;
+        wr64(freshq, candidate);
+        if (count_in(ctx, cn, fresh, 16) || count_in((const uint8_t *)lua, strlen(lua), fresh, 16) ||
+            count_in(ctx, cn, freshq, 8)) continue;
+        fresh_id = candidate;
+        break;
+    }
+    if (!fresh_id) { say(err, errn, "No unused reserved ID is available for the released slot."); goto done; }
+    replace_in(ctx, cn, old, fresh, 16);
+    replace_in(ctx, cn, oldq, freshq, 8);
+    lua2 = lua_for_context(lua, sha_at, adler_at, adler_len, ctx, cn);
+    if (!lua2) { say(err, errn, "Not enough memory."); goto done; }
+    replace_in((uint8_t *)lua2, strlen(lua2), old, fresh, 16);
+    ini2 = malloc(strlen(ini) + 8);
+    if (!ini2) { say(err, errn, "Not enough memory."); goto done; }
+    size_t pre = (size_t)(at - ini);
+    memcpy(ini2, ini, pre);
+    snprintf(ini2 + pre, strlen(ini) + 8 - pre, "spare=%s%s", fresh, at + strlen(line));
+    const void *data[3] = {ctx, lua2, ini2};
+    size_t len[3] = {cn, strlen(lua2), strlen(ini2)};
+    if (!swap_in(install_dir, NAMES, data, len, 3, backup_dir, err, errn)) goto done;
+    if (spare_out) *spare_out = fresh_id;
+    ok = true;
+    app_log("install image: donor %s released as spare %s (backup %s)", old, fresh, backup_dir);
+done:
+    free(ini);
+    free(lua);
+    free(ctx);
+    free(lua2);
+    free(ini2);
+    return ok;
+}
+
 // ---- the install image's save-guard user
 
 static bool parse_user(const char *hex, uint8_t out[16]) {
@@ -1017,7 +1284,7 @@ done:
 bool hosts_patch_check(const char *exefs_path, const char *game_dir, uint64_t host, int *changes, ProgressFn cb,
                        char *err, size_t errn) {
     *changes = 0;
-    if (host == SEEDSOW_TITLE) return true;   // Seedsow has none
+    if (host == SEEDSOW_TITLE) return true;   // Seedsow Demo has none
     VfsFile *f = vfs_open(VFS_SD, exefs_path, false);
     if (!f) return say(err, errn, "The game's code image can't be opened.");
     Pfs x;

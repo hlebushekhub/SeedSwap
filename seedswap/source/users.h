@@ -6,7 +6,7 @@
 //  * config.ini exploit_user=<uid>[,<uid>], the users whose Seedsow save has the exploit; while it names
 //    none, SeedSwap looks for the kaiHEN chain's files in each user's Seedsow save (read-only) and
 //    writes the users that have them there;
-//  * the loader's own protected users (PROTECTED_USERS in SD:/kaihen/s2_ml.lua);
+//  * the loader's own protected users (PROTECTED_USERS in SD:/kaihen-seedsow/s2_ml.lua);
 //  * users kept out by hand (Y in the list; config.ini protected_users=<uid>,<uid>);
 //  * with the loader's save guard on, every user but the guard's, unless the guard follows the play user:
 //    when the install image's guard can be changed (hosts.h hostimg_set_guard) and the exploit save's

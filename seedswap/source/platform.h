@@ -10,6 +10,8 @@
 #define SCREEN_W 1280
 #define SCREEN_H 720
 
+#define INSTALLED_APPS_MAX 512  // enough for the console application-record list
+
 typedef struct {
     uint32_t *px;   // RGBA8888 in memory order R,G,B,A (u32 little endian: A<<24|B<<16|G<<8|R)
     int w, h, stride;  // stride in pixels
@@ -56,9 +58,9 @@ int vfs_rename(VfsRoot r, const char *from, const char *to);  // file or directo
 int64_t vfs_free_space(VfsRoot r);
 const char *vfs_last_error(void);
 
-// ---- the account save of one user for the host title (Seedsow 0100ee5021c9e000 unless
+// ---- the account save of one user for the host title (Seedsow Lullaby Demo unless
 // save_set_title chose another host), mounted as VFS_SAVE
-#define SEEDSOW_TITLE 0x0100ee5021c9e000ULL
+#define SEEDSOW_TITLE 0x010042d022aea000ULL
 // The title whose saves the calls below open (unmounts a save that is open). Seedsow until set.
 void save_set_title(uint64_t title);
 uint64_t save_title(void);
@@ -86,5 +88,7 @@ bool user_name(const Uid *uid, char *out, size_t n);  // profile nickname, false
 // SEEDSWAP_APPS, "id=name,id=name"). -1 when the console can't tell.
 // platform: the game's content platform from ns (ApplicationDeliveryInfo, 20.0.0+): 0 = Switch 1 (Nx),
 // above 0 = another (Switch 2), -1 = not known (the PC preview: SEEDSWAP_SWITCH2 lists Switch 2 IDs).
-typedef struct { uint64_t id; char name[64]; int platform; } AppEntry;
+typedef struct { uint64_t id; uint64_t application_id; char name[64]; int platform; } AppEntry;
 int apps_list(AppEntry *out, int max);
+// The installed title's JPEG/PNG icon from its Control Data; *data is malloc'd.
+bool app_icon(uint64_t application_id, void **data, size_t *size);

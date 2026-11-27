@@ -90,14 +90,41 @@ static void scan_dir(const char *dir, NspInfo *out, int max, int *count) {
     free(e);
 }
 
+static void scan_nup_dir(NspInfo *out, int max, int *count) {
+    VfsEntry *e = NULL;
+    int k = 0;
+    mkdirs(VFS_SD, NUP_DIR);
+    if (vfs_list(VFS_SD, NUP_DIR, &e, &k) != 0) return;
+    for (int i = 0; i < k && *count < max; i++) {
+        if (e[i].is_dir || !ends_with(e[i].name, ".nup")) continue;
+        NspInfo *n = &out[(*count)++];
+        memset(n, 0, sizeof(*n));
+        n->is_nup = true;
+        n->kind = NSP_BASE;
+        n->size = e[i].size;
+        snprintf(n->file, sizeof(n->file), "%s", e[i].name);
+        snprintf(n->container, sizeof(n->container), ".nup");
+        snprintf(n->path, sizeof(n->path), "%s/%s", NUP_DIR, e[i].name);
+        size_t len = strlen(e[i].name);
+        if (len > 4) len -= 4; else len = 0;
+        if (len >= sizeof(n->name)) len = sizeof(n->name) - 1;
+        memcpy(n->name, e[i].name, len);
+        n->name[len] = 0;
+    }
+    free(e);
+}
+
 static int cmp_nsp(const void *a, const void *b) {
     const NspInfo *x = a, *y = b;
     int c = strcasecmp(x->name, y->name);
-    return c ? c : x->kind - y->kind;
+    if (c) return c;
+    if (x->is_nup != y->is_nup) return x->is_nup ? -1 : 1;
+    return x->kind - y->kind;
 }
 
 int nsp_scan(NspInfo *out, int max) {
     int count = 0;
+    scan_nup_dir(out, max, &count);
     scan_dir(NSP_DIR, out, max, &count);
     scan_dir("/", out, max, &count);
     qsort(out, (size_t)count, sizeof(NspInfo), cmp_nsp);
@@ -109,6 +136,23 @@ static uint64_t rd64(const uint8_t *p) { return (uint64_t)rd32(p) | (uint64_t)rd
 
 bool nsp_inspect(NspInfo *n) {
     n->inspected = true;
+    if (n->is_nup) {
+        NupSummary summary;
+        char err[192] = {0};
+        if (!nup_inspect(n->path, &summary, err, sizeof(err))) {
+            snprintf(n->err, sizeof(n->err), "%s", err[0] ? err : "invalid NUP package");
+            n->ok = false;
+            return false;
+        }
+        n->nup = summary;
+        n->title_id = summary.title_id;
+        n->kind = NSP_BASE;
+        n->with_update = summary.has_update;
+        if (summary.name[0]) snprintf(n->name, sizeof(n->name), "%s", summary.name);
+        if (summary.display_version[0]) snprintf(n->version, sizeof(n->version), "%s", summary.display_version);
+        n->ok = true;
+        return true;
+    }
     VfsFile *f = vfs_open(VFS_SD, n->path, false);
     if (!f) { snprintf(n->err, sizeof(n->err), "cannot open: %s", vfs_last_error()); return false; }
     uint8_t h[0x200];

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // SeedSwap for kaiHEN: turns your own game dumps into games the on-console
-// modloader runs in place of Seedsow Lullaby, one save per game.
+// modloader runs in place of Seedsow Lullaby Demo, one save per game.
 //
 // The Seedsow launcher's B button installs this file from the exploit save
 // to SD:/switch/seedswap.nro. Saves are only ever written for the play user;

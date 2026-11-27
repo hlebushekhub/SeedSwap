@@ -34,6 +34,6 @@ int gfx_text_ellipsis(int font, int x, int y, int max_w, Color c, const char *ut
 int gfx_text_wrap(int font, int x, int y, int max_w, int max_lines, Color c, const char *utf8);
 int gfx_line_height(int font);
 
-bool img_decode_jpeg(const void *data, int size, Image *out);  // RGBA
+bool img_decode_image(const void *data, int size, Image *out);  // JPEG or PNG, RGBA
 bool img_scale(const Image *src, int w, int h, Image *out);    // area-averaged downscale
 void img_free(Image *img);

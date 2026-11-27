@@ -420,6 +420,7 @@ int apps_list(AppEntry *out, int max) {
         if (eq && eq - p == 16) {
             memcpy(id, p, 16);
             out[n].id = strtoull(id, NULL, 16);
+            out[n].application_id = out[n].id;
             snprintf(out[n].name, sizeof(out[n].name), "%.*s", (int)(k - 17), eq + 1);
             const char *s2 = getenv("SEEDSWAP_SWITCH2");
             out[n].platform = s2 && strstr(s2, id) ? 1 : 0;
@@ -429,4 +430,12 @@ int apps_list(AppEntry *out, int max) {
         if (*p == ',') p++;
     }
     return n;
+}
+
+
+bool app_icon(uint64_t application_id, void **data, size_t *size) {
+    (void)application_id;
+    if (data) *data = NULL;
+    if (size) *size = 0;
+    return false;
 }

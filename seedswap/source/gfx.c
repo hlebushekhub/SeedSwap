@@ -264,7 +264,7 @@ int gfx_text_wrap(int font, int x, int y, int max_w, int max_lines, Color c, con
 }
 
 // ---- images
-bool img_decode_jpeg(const void *data, int size, Image *out) {
+bool img_decode_image(const void *data, int size, Image *out) {
     int w = 0, h = 0, n = 0;
     unsigned char *px = stbi_load_from_memory(data, size, &w, &h, &n, 4);
     if (!px) return false;
