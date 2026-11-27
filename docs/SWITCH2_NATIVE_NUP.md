@@ -36,6 +36,8 @@ The branch supports a split RomFS representation using `romfs.parts/partNNN.bin`
 
 The install-image directory is `/kaihen-seedsow/ml/install`, rather than `/kaihen/ml/install`. This keeps SeedSwap's image, host-slot metadata, and save-guard configuration separate from other kaiHEN/CivSwitch installations that use the generic path.
 
+**Integration note:** this is the path expected by the tested 0.12.16 C-source snapshot. The bundled 0.12.x `sd/`, `save/`, and loader build assets in the original repository still contain `/kaihen` references. A complete installable release must port the same namespace into the SD-stage scripts and image-generation tools. The local console readback used to verify the path is not committed: its generated host list and install image are device-specific.
+
 ## Build and test
 
 Build the NRO from `seedswap/` with the project's `ounce-devkit` image:

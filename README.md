@@ -1,7 +1,8 @@
 # SeedSwap
 
-SeedSwap lets you play Switch 1 games on a Switch 2 by running them in place of Seedsow Lullaby or
-another installed Switch 1 game.
+> **Experimental Switch 2 development branch:** this branch adds native Switch 2 donors, Switch 2 Edition handling, an on-console NUP v1 installer, and an **Unload from host** action. See [the implementation notes](docs/SWITCH2_NATIVE_NUP.md). This is a tested 0.12.16 source snapshot; it has not yet been ported to the newer upstream 1.0.1 tree. See [upstream handoff notes](docs/UPSTREAM_HANDOFF.md) before building a complete SD release.
+
+SeedSwap lets you run Switch 1 and native Switch 2 games on a Switch 2 by running them in place of Seedsow Lullaby or another installed donor title.
 - It needs firmware 23.0.1 with kaiHEN.
 - You pick and switch games on the console.
 
@@ -64,7 +65,7 @@ In short:
 3. Restart. Start Seedsow on that user, and press A in the launcher.
 4. Open SeedSwap. It finds the user with the exploit save and never uses that user.
 5. In the Saves tab, press Y and pick the user who plays. Restart and run the launcher (A) again.
-6. In the Library, press - and pick a host: Seedsow, or any installed Switch 1 game. Then switch games.
+6. In the Library, press - and pick a donor that matches the game: a Switch 1 donor for Switch 1 games, or a native Switch 2 donor for native Switch 2 games. Prepared Switch 2 Editions are the documented cross-platform exception. Then switch games.
 
 ## Launcher buttons
 
