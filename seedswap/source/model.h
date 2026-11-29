@@ -22,6 +22,8 @@ typedef struct {
     char prev_version[32];  // the version an update replaced ("" = never updated)
     char target_npdm[32]; // preserved original target NPDM sidecar
     char target_npdm_sha256[65]; // hash recorded by the PC package builder
+    char language[16];       // per-game nn::oe::GetDesiredLanguage override ("auto" or BCP-47)
+    uint32_t supported_languages; // NACP supported_language_flag; 0 = unknown
     int64_t version_code;   // the package's version number (0 = base game, 65536 per update); -1 unknown
     uint64_t title_id;      // 0 when game.ini has none
     int64_t romfs_size, exefs_size;
@@ -145,6 +147,8 @@ bool uid_protected(const Uid *u);   // a user that can never be the play user (u
 bool lib_compat_wanted(const Library *L, int idx);
 bool lib_compat(Library *L, int idx, bool apply, ProgressFn cb, char *err, size_t errn);
 bool lib_compat_revert(Library *L, int idx, char *err, size_t errn);
+// Per-game language override. "auto" restores the original ExeFS; otherwise tag is a BCP-47 code.
+bool lib_language_set(Library *L, int idx, const char *tag, ProgressFn cb, char *err, size_t errn);
 // Add-on content (dlc_game.h). lib_dlc_blocker: NULL when the game's files may change now (an active
 // game's romfs.bin grows, which needs a loader that reads sizes live).
 const char *lib_dlc_blocker(const Library *L, int idx);

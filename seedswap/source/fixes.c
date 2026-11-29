@@ -30,10 +30,14 @@ static bool mod_open(const NsoImage *nso, Mod *m) {
     if (size < 8) return false;
     uint32_t mod0 = rd32(img + 4);
     if ((uint64_t)mod0 + 8 > size || memcmp(img + mod0, "MOD0", 4)) return false;
-    uint64_t dyn = (uint64_t)mod0 + (uint64_t)(int64_t)(int32_t)rd32(img + mod0 + 4);
+    int64_t dyn_signed = (int64_t)mod0 + (int32_t)rd32(img + mod0 + 4);
+    if (dyn_signed < 0 || (uint64_t)dyn_signed >= size) return false;
+    uint64_t dyn = (uint64_t)dyn_signed;
     uint64_t hash = 0;
     size_t step = m->wide ? 16 : 8;
-    for (int i = 0; i < 128 && dyn + step * (uint64_t)(i + 1) <= size; i++) {
+    // Some titles have more than 128 DT_NEEDED entries before DT_SYMTAB/DT_STRTAB.
+    // Bound the walk by both the image and a generous cap for malformed modules.
+    for (uint32_t i = 0; i < 4096 && (uint64_t)(i + 1) <= (size - dyn) / step; i++) {
         const uint8_t *e = img + dyn + step * i;
         uint64_t tag = m->wide ? rd64(e) : rd32(e), val = m->wide ? rd64(e + 8) : rd32(e + 4);
         if (!tag) break;
@@ -825,4 +829,84 @@ int fixes_apply(uint64_t program_id, FixModule *modules, int count, FixRecord *o
         free(saved);
     }
     return n;
+}
+
+// ---- per-game language override
+typedef struct {
+    const char *tag;
+    uint32_t flag;
+} LanguageCodeMap;
+
+static const LanguageCodeMap language_codes[] = {
+    {"ja",      1u << 0},
+    {"en-US",   1u << 1},
+    {"fr",      1u << 2},
+    {"de",      1u << 3},
+    {"it",      1u << 4},
+    {"es",      1u << 5},
+    {"zh-CN",   1u << 6},
+    {"ko",      1u << 7},
+    {"nl",      1u << 8},
+    {"pt",      1u << 9},
+    {"ru",      1u << 10},
+    {"zh-TW",   1u << 11},
+    {"en-GB",   1u << 12},
+    {"fr-CA",   1u << 13},
+    {"es-419",  1u << 14},
+    {"zh-Hans", 1u << 15},
+    {"zh-Hant", 1u << 16},
+    {"pt-BR",   1u << 17},
+};
+
+uint64_t fixes_language_code(const char *tag) {
+    if (!tag || !tag[0] || !strcmp(tag, "auto")) return 0;
+    size_t n = strlen(tag);
+    if (n > 8) return 0;
+    uint64_t code = 0;
+    for (size_t i = 0; i < n; i++) code |= (uint64_t)(uint8_t)tag[i] << (i * 8);
+    return code;
+}
+
+uint32_t fixes_language_flag(const char *tag) {
+    if (!tag) return 0;
+    for (size_t i = 0; i < sizeof(language_codes) / sizeof(language_codes[0]); i++)
+        if (!strcmp(tag, language_codes[i].tag)) return language_codes[i].flag;
+    return 0;
+}
+
+int fixes_language_override(NsoImage *nso, uint64_t language_code) {
+    static const char symbol[] = "_ZN2nn2oe18GetDesiredLanguageEv";
+    if (!nso || !language_code || nso_is32(nso)) return -1;
+
+    Mod m;
+    if (!mod_open(nso, &m) || !m.wide) return -1;
+
+    long stubs[64];
+    int count = stubs_of(&m, symbol, false, stubs, 64);
+    if (count <= 0) return 0;
+
+    int patched = 0;
+    for (int i = 0; i < count; i++) {
+        long at = stubs[i];
+        if (at < 0 || (uint64_t)at + 16 > nso->size[0]) return -1;
+
+        // Do not overwrite an unknown code stub. The caller always patches a clean backup image.
+        uint32_t w0 = rd32(nso->image + at);
+        uint32_t w1 = rd32(nso->image + at + 4);
+        uint32_t w2 = rd32(nso->image + at + 8);
+        uint32_t w3 = rd32(nso->image + at + 12);
+        if ((w0 & 0x9F00001Fu) != 0x90000010u ||
+            (w1 & 0xFFC003FFu) != 0xF9400211u ||
+            (w2 & 0xFFC003FFu) != 0x91000210u ||
+            w3 != 0xD61F0220u) return -1;
+
+        // A 16-byte AArch64 thunk: ldr x0, [pc, #8]; ret; .quad LanguageCode.
+        // This preserves the 64-bit BCP-47 code without needing a scratch register or a code cave.
+        wr32(nso->image + at,     0x58000040u);
+        wr32(nso->image + at + 4, 0xD65F03C0u);
+        for (int b = 0; b < 8; b++)
+            nso->image[at + 8 + b] = (uint8_t)(language_code >> (b * 8));
+        patched++;
+    }
+    return patched;
 }

@@ -32,7 +32,7 @@
 #define NUP_IO_CHUNK (1024u * 1024u)
 #define NUP_MAX_EXEFS (512u * 1024u * 1024u)
 #ifndef SEEDSWAP_VERSION
-#define SEEDSWAP_VERSION "0.12.18"
+#define SEEDSWAP_VERSION "0.12.23"
 #endif
 
 enum { NUP_BASE = 0, NUP_UPDATE = 1, NUP_ADDON = 2, NUP_ADDON_UPDATE = 3, NUP_SYSTEM = 4 };
@@ -78,6 +78,7 @@ typedef struct {
     size_t size;
     const uint8_t *nacp, *icon;
     size_t nacp_size, icon_size;
+    uint32_t supported_language_flag;
     char name[128], publisher[96], display_version[32];
     uint64_t save_size, save_journal;
 } NupMeta;
@@ -606,6 +607,7 @@ static bool nup_meta_load(Nup *n, int package_index, NupMeta *m, char *err, size
     }
     if (m->nacp) {
         const uint8_t *nacp = m->nacp;
+        if (m->nacp_size >= 0x3030) m->supported_language_flag = nup_rd32(nacp + 0x302c);
         int lang = -1;
         for (int i = 0; i < 16; i++)
             if (nacp[i * 0x300] && (lang < 0 || i == 0)) lang = i;
@@ -1636,6 +1638,8 @@ static bool nup_write_game_ini(const char *path, const char *id, const NupMeta *
         !nup_ini_add(buf, sizeof(buf), "version", version)) goto too_large;
     snprintf(value, sizeof(value), "%u", summary->version_code);
     if (!nup_ini_add(buf, sizeof(buf), "version_code", value)) goto too_large;
+    snprintf(value, sizeof(value), "%08X", meta->supported_language_flag);
+    if (!nup_ini_add(buf, sizeof(buf), "supported_languages", value)) goto too_large;
     snprintf(value, sizeof(value), "%u", summary->base_version_code);
     if (!nup_ini_add(buf, sizeof(buf), "base_version_code", value) ||
         !nup_ini_add(buf, sizeof(buf), "title_id", tid)) goto too_large;
@@ -1739,6 +1743,8 @@ bool nup_install(Library *L, const char *path, bool allow_older, ProgressFn cb,
     uint8_t exefs_sha[32], romfs_sha[32];
     char *old_ini = NULL;
     int old_index = -1;
+    int64_t old_version_code = -1;
+    bool reset_language = false;
     uint64_t need_space = 0;
 
     if ((uint8_t)(base_pkg->title_id >> 56) != 0x04) {
@@ -1865,6 +1871,39 @@ bool nup_install(Library *L, const char *path, bool allow_older, ProgressFn cb,
         snprintf(err, errn, "Cannot read the previous game.ini; refusing to replace its metadata.");
         goto done;
     }
+    if (old_ini) {
+        old_version_code = ini_get_i64(old_ini, "version_code", -1);
+        reset_language = old_version_code != (int64_t)summary.version_code;
+    }
+    if (old_index >= 0) {
+        char language_ini_path[320], active_language[16] = "auto";
+        snprintf(language_ini_path, sizeof(language_ini_path), "%s/language.ini", gdir);
+        bool language_ini_exists = nup_path_exists(language_ini_path, NULL);
+        char *language_ini = read_text(VFS_SD, language_ini_path, 4096);
+        if (language_ini_exists && !language_ini) {
+            snprintf(err, errn, "Cannot read the game's language settings; refusing to replace its ExeFS.");
+            goto done;
+        }
+        if (language_ini) {
+            if (!ini_get(language_ini, "language", active_language, sizeof(active_language))) {
+                free(language_ini);
+                snprintf(err, errn, "The game's language settings are incomplete; refusing to replace its ExeFS.");
+                goto done;
+            }
+            free(language_ini);
+        }
+        char language_backup_path[320];
+        snprintf(language_backup_path, sizeof(language_backup_path), "%s/%s", gdir, LANGUAGE_ORIGINAL);
+        bool language_backup_exists = nup_path_exists(language_backup_path, NULL);
+        if (language_backup_exists && !language_ini_exists) {
+            snprintf(err, errn, "An unverified language backup exists. Resolve it in SeedSwap before updating or replacing this game.");
+            goto done;
+        }
+        if (strcmp(active_language, "auto")) {
+            snprintf(err, errn, "Restore Automatic language for this game in its Library menu before updating or replacing it.");
+            goto done;
+        }
+    }
     if (!nup_write_game_ini(game_ini_part, id, &meta, &summary, filename, program_id, exefs_size, romfs_size,
                             exefs_sha, romfs_sha, old_ini, addon_count, err, errn)) goto done;
     if (cb && !cb(0.95f, "Saving SeedSwap library entry")) {
@@ -1892,6 +1931,13 @@ bool nup_install(Library *L, const char *path, bool allow_older, ProgressFn cb,
     if (!nup_swap_install(&swaps[ini_swap], game_ini_part, err, errn)) goto rollback;
     for (int i = 0; i < swap_count; i++) nup_swap_commit(&swaps[i]);
     ok = true;
+    if (reset_language) {
+        char language_path[320], language_backup[320];
+        snprintf(language_path, sizeof(language_path), "%s/language.ini", gdir);
+        snprintf(language_backup, sizeof(language_backup), "%s/exefs-language-original.nsp", gdir);
+        vfs_delete(VFS_SD, language_path);
+        vfs_delete(VFS_SD, language_backup);
+    }
     if (out) {
         snprintf(result.id, sizeof(result.id), "%s", id);
         snprintf(result.name, sizeof(result.name), "%s", meta.name[0] ? meta.name : "Switch 2 game");

@@ -70,6 +70,8 @@ typedef struct {
     bool patched;              // base game + update
     uint64_t from_base, from_patch;
     uint64_t restarts;         // times a compressed dump was read again from its start
+    bool packed;                // NCA CompressionInfo layer was unpacked into romfs.bin
+    uint64_t packed_size;       // size of the stored packed data level
 } RomfsResult;
 
 // Writes the RomFS of base (patched by `patch` when not NULL) to path on the SD card, then reads it
@@ -77,3 +79,6 @@ typedef struct {
 bool stage_romfs(Nca *base, Nca *patch, const char *path, ProgressFn cb, RomfsResult *out, char *err, size_t errn);
 // The size romfs.bin will have, without reading the data (for the free-space check).
 bool stage_romfs_size(Nca *base, Nca *patch, uint64_t *size, char *err, size_t errn);
+bool stage_romfs_packed(Nca *base, Nca *patch);
+// One raw LZ4 block (no frame): true only when it expands to exactly dst_n bytes.
+bool stage_lz4_block(const uint8_t *src, size_t src_n, uint8_t *dst, size_t dst_n);

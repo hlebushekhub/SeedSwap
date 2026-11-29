@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Game dumps on the SD card (.nsp, .nsz, .xci, .xcz) and decrypted Switch 2 NUP packages.
-// Dumps are scanned in /nups, /seedswap/nsp, and the SD root; NUP files are read from /nups.
+// Dumps are scanned in /games, /seedswap/nsp, and the SD root; NUP files are read from /games.
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,7 +27,7 @@ typedef struct {
     char container[8];
 } NspInfo;
 
-int nsp_scan(NspInfo *out, int max);   // NSP/NSZ in SD:/seedswap/nsp and root; NUP in SD:/nups
+int nsp_scan(NspInfo *out, int max);   // NSP/NSZ/XCI/XCZ and NUP in SD:/games, plus /seedswap/nsp and the SD root
 bool nsp_is_dump(const char *file_name);  // .nsp, .nsz, .xci or .xcz
 bool nsp_inspect(NspInfo *n);          // reads a PFS0 header or validates a NUP TOC
 const char *nsp_kind_name(int kind);

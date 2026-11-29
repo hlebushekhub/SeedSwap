@@ -47,3 +47,8 @@ bool compat_image_key(const char *exefs_path, char out[17]);
 bool compat_rekey(const char *game_dir, const char *old_key, const char *new_key);
 // Puts COMPAT_ORIGINAL back as the game's exefs.nsp.
 bool compat_revert(const char *exefs_path, const char *game_dir, CompatInfo *out, char *err, size_t errn);
+
+// Per-game language override through nn::oe::GetDesiredLanguage in the main NSO.
+#define LANGUAGE_ORIGINAL "exefs-language-original.nsp"
+bool language_set(const char *exefs_path, const char *game_dir, const char *tag, int64_t version_code,
+                  ProgressFn cb, char *err, size_t errn);

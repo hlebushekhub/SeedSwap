@@ -8,7 +8,7 @@
 
 #include "model.h"
 
-#define NUP_DIR "/nups"
+#define NUP_DIR "/games"
 
 typedef struct {
     uint64_t title_id;

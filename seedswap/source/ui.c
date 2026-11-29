@@ -32,11 +32,11 @@
 enum { TAB_LIBRARY, TAB_CONVERT, TAB_SAVES, TAB_LOG, TAB_COUNT };
 enum { SORT_PLATFORM, SORT_NAME, SORT_SIZE, SORT_SIZE_SMALLER, SORT_COUNT };
 static const char *TAB_NAMES[TAB_COUNT] = {"Library", "Convert", "Saves", "Log"};
-typedef enum { DLG_NONE, DLG_CONFIRM, DLG_MESSAGE, DLG_PROGRESS, DLG_CHOOSE, DLG_USERS, DLG_HOSTS, DLG_GAME_MENU, DLG_SAVE_GAMES } DlgKind;
+typedef enum { DLG_NONE, DLG_CONFIRM, DLG_MESSAGE, DLG_PROGRESS, DLG_CHOOSE, DLG_USERS, DLG_HOSTS, DLG_GAME_MENU, DLG_LANGUAGE, DLG_SAVE_GAMES } DlgKind;
 typedef enum {
-    ACT_NONE, ACT_SWITCH, ACT_BACKUP, ACT_RESTORE, ACT_COMPAT, ACT_COMPAT_REVERT, ACT_DLC_ADD, ACT_DLC_REMOVE, ACT_CONVERT,
-    ACT_DELETE_DUMPS, ACT_SET_USER, ACT_ADD_HOST, ACT_MOVE, ACT_DELETE_GAME, ACT_DELETE_SAVES, ACT_REMOVE_HOST,
-    ACT_NUP_INSTALL, ACT_UNLOAD_HOST
+    ACT_NONE, ACT_SWITCH, ACT_BACKUP, ACT_RESTORE, ACT_COMPAT, ACT_COMPAT_REVERT, ACT_LANGUAGE,
+    ACT_DLC_ADD, ACT_DLC_REMOVE, ACT_CONVERT, ACT_DELETE_DUMPS, ACT_SET_USER, ACT_ADD_HOST, ACT_MOVE,
+    ACT_DELETE_GAME, ACT_DELETE_SAVES, ACT_REMOVE_HOST, ACT_NUP_INSTALL, ACT_UNLOAD_HOST
 } Action;
 
 typedef struct { bool app; int i; } HostRow;   // a row of the host list: a host, or an installed game
@@ -63,6 +63,7 @@ static struct {
     Action menu_actions[4];
     char menu_labels[4][72], menu_note[220];
     int menu_count, menu_sel, menu_game;
+    int language_game, language_sel, language_top;
     bool delete_game_has_saves, delete_game_save;
     bool delete_host_has_saves, delete_host_saves;
     bool delete_saves_from_tab;
@@ -89,6 +90,74 @@ static struct {
     AppEntry apps[INSTALLED_APPS_MAX];  // all installed games that could become a host
     int app_count;
 } U;
+
+typedef struct {
+    const char *tag;
+    const char *label;
+    uint32_t flag;
+} LanguageOption;
+
+static const LanguageOption LANGUAGE_OPTIONS[] = {
+    {"auto",     "Automatic (game/system)", 0},
+    {"ja",       "Japanese",                1u << 0},
+    {"en-US",    "English (US)",             1u << 1},
+    {"fr",       "French",                   1u << 2},
+    {"de",       "German",                   1u << 3},
+    {"it",       "Italian",                  1u << 4},
+    {"es",       "Spanish",                  1u << 5},
+    {"zh-CN",    "Chinese (Simplified)",     1u << 6},
+    {"ko",       "Korean",                   1u << 7},
+    {"nl",       "Dutch",                    1u << 8},
+    {"pt",       "Portuguese",               1u << 9},
+    {"ru",       "Russian",                  1u << 10},
+    {"zh-TW",    "Chinese (Traditional)",    1u << 11},
+    {"en-GB",    "English (UK)",             1u << 12},
+    {"fr-CA",    "French (Canada)",          1u << 13},
+    {"es-419",   "Spanish (Latin America)",  1u << 14},
+    {"zh-Hans",  "Chinese (Simplified)",     1u << 15},
+    {"zh-Hant",  "Chinese (Traditional)",    1u << 16},
+    {"pt-BR",    "Portuguese (Brazil)",      1u << 17},
+};
+
+static int language_option_count(const Game *g) {
+    int n = 0;
+    for (size_t i = 0; i < sizeof(LANGUAGE_OPTIONS) / sizeof(LANGUAGE_OPTIONS[0]); i++)
+        if (i == 0 || !g || !g->supported_languages || (g->supported_languages & LANGUAGE_OPTIONS[i].flag)) n++;
+    return n;
+}
+
+static const LanguageOption *language_option_at(const Game *g, int visible_index) {
+    int visible = 0;
+    for (size_t i = 0; i < sizeof(LANGUAGE_OPTIONS) / sizeof(LANGUAGE_OPTIONS[0]); i++) {
+        if (i != 0 && g && g->supported_languages && !(g->supported_languages & LANGUAGE_OPTIONS[i].flag)) continue;
+        if (visible++ == visible_index) return &LANGUAGE_OPTIONS[i];
+    }
+    return NULL;
+}
+
+static int language_option_index(const Game *g, const char *tag) {
+    int count = language_option_count(g);
+    for (int i = 0; i < count; i++) {
+        const LanguageOption *opt = language_option_at(g, i);
+        if (opt && tag && !strcmp(opt->tag, tag)) return i;
+    }
+    return 0;
+}
+
+static const char *language_label(const char *tag) {
+    for (size_t i = 0; i < sizeof(LANGUAGE_OPTIONS) / sizeof(LANGUAGE_OPTIONS[0]); i++)
+        if (tag && !strcmp(tag, LANGUAGE_OPTIONS[i].tag)) return LANGUAGE_OPTIONS[i].label;
+    return tag && tag[0] ? tag : "Automatic (game/system)";
+}
+
+static const Game *language_game_current(void) {
+    return U.language_game >= 0 && U.language_game < U.lib.count ? &U.lib.games[U.language_game] : NULL;
+}
+
+static int language_dialog_rows(void) {
+    int n = language_option_count(language_game_current());
+    return n < 6 ? n : 6;
+}
 
 // ---- small helpers
 static int text_h(int font, int w, const char *s) {  // measure a wrapped paragraph
@@ -437,6 +506,7 @@ static void draw_dialog(void) {
                : U.dlg == DLG_HOSTS ? 58 * (U.host_row_count < HOST_ROWS ? U.host_row_count : HOST_ROWS) + 40
                : U.dlg == DLG_SAVE_GAMES ? 58 * (U.save_game_count < HOST_ROWS ? U.save_game_count : HOST_ROWS) + 40
                 : U.dlg == DLG_GAME_MENU ? 54 * U.menu_count + (U.menu_note[0] ? text_h(FONT_SMALL, w - pad * 2, U.menu_note) + 28 : 28)
+               : U.dlg == DLG_LANGUAGE ? 116 + 48 * language_dialog_rows()
                : text_h(FONT_BODY, w - pad * 2, U.dlg_body);
     if (body_h > 400 && U.dlg != DLG_USERS) body_h = 400;
     int h = pad + 44 + body_h + (U.dlg == DLG_PROGRESS ? 24 : 86);
@@ -540,6 +610,40 @@ static void draw_dialog(void) {
         hint(bx, by, "B", "Close");
         bx -= 28 + hint_w("A", "Delete slots");
         hint(bx, by, "A", "Delete slots");
+        return;
+    }
+    if (U.dlg == DLG_LANGUAGE) {
+        const Game *g = language_game_current();
+        int count = language_option_count(g);
+        int rows = language_dialog_rows();
+        gfx_text(FONT_SMALL, r.x + pad, y, C_DIM,
+                 "Override the language returned to this game. Automatic leaves its normal language choice unchanged.");
+        int list_y = y + 34;
+        if (!g || !g->supported_languages) {
+            gfx_text(FONT_SMALL, r.x + pad, y + 20, C_WARN,
+                     "Supported-language metadata is unknown; the game may ignore languages it does not contain.");
+            list_y = y + 54;
+        }
+        for (int row_index = 0; row_index < rows && U.language_top + row_index < count; row_index++) {
+            int visible = U.language_top + row_index;
+            const LanguageOption *opt = language_option_at(g, visible);
+            if (!opt) continue;
+            Rect row = {r.x + pad, list_y + 48 * row_index, w - pad * 2, 44};
+            gfx_round(row, 12, visible == U.language_sel ? C_SEL : C_PANEL2);
+            if (visible == U.language_sel) gfx_round_outline(row, 12, 2, C_ACCENT);
+            gfx_text_ellipsis(FONT_BODY_BOLD, row.x + 16, row.y + 10, row.w - 130, C_TEXT, opt->label);
+            if (g && !strcmp(g->language, opt->tag)) {
+                int tw = gfx_text_width(FONT_SMALL, "Current") + 22;
+                pill(row.x + row.w - tw - 12, row.y + 8, "Current",
+                     RGBA(0x3f, 0xb9, 0x7a, 40), C_ACCENT);
+            }
+        }
+        bx -= hint_w("B", "Back");
+        hint(bx, by, "B", "Back");
+        bx -= 28 + hint_w("Y", "Auto");
+        hint(bx, by, "Y", "Auto");
+        bx -= 28 + hint_w("A", "Apply");
+        hint(bx, by, "A", "Apply");
         return;
     }
     if (U.dlg == DLG_GAME_MENU) {
@@ -745,6 +849,24 @@ static void run_action(void) {
         reload();
         if (ok) message(C_ACCENT, "Patches removed", "%s is back to its unpatched files. Press X to patch it again.", name);
         else message(C_BAD, "Not removed", "%s", err);
+        break;
+    }
+    case ACT_LANGUAGE: {
+        if (U.act_arg < 0 || U.act_arg >= L->count) break;
+        char name[128], tag[16], label[64];
+        snprintf(name, sizeof(name), "%s", L->games[U.act_arg].name);
+        const LanguageOption *opt = language_option_at(&L->games[U.act_arg], U.language_sel);
+        if (!opt) { message(C_BAD, "Language not changed", "The selected language is no longer available."); break; }
+        snprintf(tag, sizeof(tag), "%s", opt->tag);
+        snprintf(label, sizeof(label), "%s", opt->label);
+        begin_progress("Setting game language");
+        bool ok = lib_language_set(L, U.act_arg, tag, progress_cb, err, sizeof(err));
+        reload();
+        if (!ok) message(C_BAD, "Language not changed", "%s\n\n%s is unchanged.", err, name);
+        else if (!strcmp(tag, "auto"))
+            message(C_ACCENT, "Automatic language restored", "%s will use its normal language selection again. Relaunch the host game to apply.", name);
+        else
+            message(C_ACCENT, "Language override applied", "%s now uses %s. Relaunch the host game to apply. This only affects this game.", name, label);
         break;
     }
     case ACT_DLC_ADD: {
@@ -1377,6 +1499,11 @@ static void open_game_menu(void) {
     } else if (!g->save_only) {
         menu_add(ACT_DELETE_GAME, "Delete game files");
     }
+    if (!g->builtin && !g->unknown && (g->active || g->parked)) {
+        char language_item[72];
+        snprintf(language_item, sizeof(language_item), "Language: %s", language_label(g->language));
+        menu_add(ACT_LANGUAGE, language_item);
+    }
     if (g->save_slots) menu_add(ACT_DELETE_SAVES, "Delete saved slots");
     if (!U.menu_count) {
         message(C_INFO, g->name, "%s", U.menu_note[0] ? U.menu_note : "There is nothing to manage for this entry.");
@@ -1392,6 +1519,15 @@ static void game_menu_choose(void) {
     Action action = U.menu_actions[U.menu_sel];
     int idx = U.menu_game;
     Game *g = &U.lib.games[idx];
+    if (action == ACT_LANGUAGE) {
+        U.language_game = idx;
+        U.language_sel = language_option_index(g, g->language);
+        U.language_top = U.language_sel > 5 ? U.language_sel - 5 : 0;
+        U.dlg = DLG_LANGUAGE;
+        U.dlg_color = C_INFO;
+        snprintf(U.dlg_title, sizeof(U.dlg_title), "Language for %s", g->name);
+        return;
+    }
     U.dlg = DLG_CONFIRM;
     U.act = action;
     U.dlg_color = C_WARN;
@@ -1616,7 +1752,7 @@ static void draw_convert(void) {
         panel((Rect){area.x, area.y, area.w, LIST_H - 8});
         gfx_text(FONT_BODY_BOLD, area.x + 28, area.y + 28, C_TEXT, "No game packages found");
         gfx_text_wrap(FONT_SMALL, area.x + 28, area.y + 64, area.w - 56, 7, C_DIM,
-                      "Put NSP/NSZ/XCI/XCZ dumps in SD:/nups, SD:/seedswap/nsp or the SD root. Put decrypted Switch 2 .nup packages in SD:/nups. Press Y to refresh.");
+                      "Put NSP/NSZ/XCI/XCZ dumps in SD:/games, SD:/seedswap/nsp or the SD root. Put decrypted Switch 2 .nup packages in SD:/games. Press Y to refresh.");
     }
     for (int k = 0; k < per && U.scroll[TAB_CONVERT] + k < U.nsp_count; k++) {
         int i = U.scroll[TAB_CONVERT] + k;
@@ -1720,7 +1856,7 @@ static void draw_convert(void) {
     } else {
         gfx_text(FONT_TITLE, x, y, C_TEXT, "Add games");
         y += 60;
-        info_row(x, y, w, "NUP folder", "SD:/nups", C_INFO);
+        info_row(x, y, w, "NUP folder", "SD:/games", C_INFO);
         y += 36;
         info_row(x, y, w, "NSP folder", "SD:/seedswap/nsp", C_TEXT);
     }
@@ -2166,6 +2302,29 @@ bool ui_input(uint64_t b) {
         if (dy && U.menu_count) U.menu_sel = (U.menu_sel + dy + U.menu_count) % U.menu_count;
         if (b & BTN_A) game_menu_choose();
         else if (b & BTN_B) U.dlg = DLG_NONE;
+        return true;
+    }
+    if (U.dlg == DLG_LANGUAGE) {
+        const Game *g = language_game_current();
+        int count = language_option_count(g);
+        int dy = (b & BTN_DOWN ? 1 : 0) - (b & BTN_UP ? 1 : 0);
+        if (dy && count) U.language_sel = (U.language_sel + dy + count) % count;
+        if (U.language_sel < U.language_top) U.language_top = U.language_sel;
+        if (U.language_sel >= U.language_top + 6) U.language_top = U.language_sel - 5;
+        if (b & BTN_B) {
+            U.dlg = DLG_GAME_MENU;
+        } else if (b & BTN_Y) {
+            U.language_sel = language_option_index(g, "auto");
+            U.act = ACT_LANGUAGE;
+            U.act_arg = U.language_game;
+            U.dlg = DLG_NONE;
+            run_action();
+        } else if (b & BTN_A) {
+            U.act = ACT_LANGUAGE;
+            U.act_arg = U.language_game;
+            U.dlg = DLG_NONE;
+            run_action();
+        }
         return true;
     }
     if (U.dlg == DLG_HOSTS) {

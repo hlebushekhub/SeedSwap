@@ -12,7 +12,7 @@ typedef struct {
     int count;
 } MockDir;
 
-static const VfsEntry nups[] = {
+static const VfsEntry games[] = {
     {.name = "Native Game.nsp", .is_dir = false, .size = 1234},
     {.name = "Native Game.nup", .is_dir = false, .size = 5678},
     {.name = "notes.txt", .is_dir = false, .size = 10},
@@ -25,7 +25,7 @@ static const VfsEntry root_dumps[] = {
     {.name = "Root Cart.xci", .is_dir = false, .size = 3456},
 };
 static const MockDir dirs[] = {
-    {"/nups", nups, (int)(sizeof(nups) / sizeof(nups[0]))},
+    {"/games", games, (int)(sizeof(games) / sizeof(games[0]))},
     {"/seedswap/nsp", library_dumps, (int)(sizeof(library_dumps) / sizeof(library_dumps[0]))},
     {"/", root_dumps, (int)(sizeof(root_dumps) / sizeof(root_dumps[0]))},
 };
@@ -64,13 +64,13 @@ int main(void) {
 
     assert(count == 4);
 
-    const NspInfo *nsp_in_nups = find_file(items, count, "Native Game.nsp");
-    assert(nsp_in_nups && !nsp_in_nups->is_nup);
-    assert(!strcmp(nsp_in_nups->path, "/nups/Native Game.nsp"));
+    const NspInfo *nsp_in_games = find_file(items, count, "Native Game.nsp");
+    assert(nsp_in_games && !nsp_in_games->is_nup);
+    assert(!strcmp(nsp_in_games->path, "/games/Native Game.nsp"));
 
-    const NspInfo *nup_in_nups = find_file(items, count, "Native Game.nup");
-    assert(nup_in_nups && nup_in_nups->is_nup);
-    assert(!strcmp(nup_in_nups->path, "/nups/Native Game.nup"));
+    const NspInfo *nup_in_games = find_file(items, count, "Native Game.nup");
+    assert(nup_in_games && nup_in_games->is_nup);
+    assert(!strcmp(nup_in_games->path, "/games/Native Game.nup"));
 
     const NspInfo *nsz_in_library = find_file(items, count, "Switch One.nsz");
     assert(nsz_in_library && !nsz_in_library->is_nup);
@@ -80,6 +80,6 @@ int main(void) {
     assert(xci_in_root && !xci_in_root->is_nup);
     assert(!strcmp(xci_in_root->path, "/Root Cart.xci"));
 
-    puts("nsp_scan: .nsp/.nup in /nups and existing dump folders passed");
+    puts("nsp_scan: .nsp/.nup in /games and existing dump folders passed");
     return 0;
 }

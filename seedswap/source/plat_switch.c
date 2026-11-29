@@ -3,6 +3,7 @@
 // framebuffer, double buffered. Files: the SD card and the Seedsow account
 // save through fsp-srv (HEN's FS proxy root, as mxdump/mxwrite use it).
 #include "platform.h"
+#include "util.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -527,7 +528,27 @@ static bool get_application_program_id(u64 app_id, u64 *out_program_id) {
     return false;
 }
 
+static uint16_t nacp_language_entries(const NacpStruct *nacp) {
+    uint16_t mask = 0;
+    for (unsigned i = 0; i < 16; i++)
+        if (nacp->lang_data.lang[i].name[0] || nacp->lang_data.lang[i].author[0])
+            mask |= (uint16_t)(1u << i);
+    return mask;
+}
+
 int apps_list(AppEntry *out, int max) {
+    u64 system_language = 0;
+    SetLanguage system_language_id = SetLanguage_ENUS;
+    bool system_language_known = false;
+    if (R_SUCCEEDED(setInitialize())) {
+        Result language_rc = setGetSystemLanguage(&system_language);
+        if (R_SUCCEEDED(language_rc))
+            system_language_known = R_SUCCEEDED(setMakeLanguage(system_language, &system_language_id));
+        setExit();
+        if (R_SUCCEEDED(language_rc))
+            app_log("language probe: system LanguageCode=0x%016llx SetLanguage=%d (RU=10)",
+                    (unsigned long long)system_language, (int)system_language_id);
+    }
     if (R_FAILED(nsInitialize())) return -1;
     bool ncm_ok = R_SUCCEEDED(ncmInitialize());
     NsApplicationControlData *cd = malloc(sizeof(*cd));
@@ -557,20 +578,36 @@ int apps_list(AppEntry *out, int max) {
             u64 size = 0;
             if (cd && R_SUCCEEDED(get_application_control_data(e->application_id, cd, &size))) {
                 normalize_nacp_titles(&cd->nacp);
+                uint16_t title_language_mask = nacp_language_entries(&cd->nacp);
+                uint32_t supported = cd->nacp.supported_language_flag;
+                NacpLanguageEntry *desired = NULL;
+                Result desired_rc = nsGetApplicationDesiredLanguage(&cd->nacp, &desired);
+                int desired_index = -1;
+                NacpLanguageEntry *language_entries = cd->nacp.lang_data.lang;
+                if (desired && desired >= language_entries && desired < language_entries + 16)
+                    desired_index = (int)(desired - language_entries);
+
                 NacpLanguageEntry *le = NULL;
                 if (R_SUCCEEDED(nacpGetLanguageEntry(&cd->nacp, &le)) && le && le->name[0]) {
                     snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(le->name), le->name);
-                } else if (R_SUCCEEDED(nsGetApplicationDesiredLanguage(&cd->nacp, &le)) && le && le->name[0]) {
-                    snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(le->name), le->name);
+                } else if (desired && desired->name[0]) {
+                    snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(desired->name), desired->name);
                 } else {
                     for (size_t lang = 0; lang < 16; lang++) {
-                        le = &((NacpLanguageEntry *)&cd->nacp)[lang];
+                        le = &cd->nacp.lang_data.lang[lang];
                         if (le->name[0]) {
                             snprintf(e->name, sizeof(e->name), "%.*s", (int)sizeof(le->name), le->name);
                             break;
                         }
                     }
                 }
+                app_log("language probe: app=%016llx program=%016llx platform=%d supported=%08x RU=%d ENUS=%d systemRU=%d desired_rc=0x%x desired_idx=%d title_entries=%04x name=%s",
+                        (unsigned long long)e->application_id, (unsigned long long)e->id, e->platform,
+                        supported, (supported & (1u << SetLanguage_RU)) != 0,
+                        (supported & (1u << SetLanguage_ENUS)) != 0,
+                        system_language_known && system_language_id == SetLanguage_RU,
+                        desired_rc, desired_index, title_language_mask,
+                        e->name[0] ? e->name : "(unnamed)");
             } else {
                 e->name[0] = 0;
             }

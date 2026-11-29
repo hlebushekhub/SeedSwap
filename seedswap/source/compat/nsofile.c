@@ -308,16 +308,21 @@ int nso_is32(const NsoImage *nso) {
     uint32_t mod0 = rd32(nso->image + 4);
     if ((uint64_t)mod0 + 8 > nso->image_size || memcmp(nso->image + mod0, "MOD0", 4))
         return 0;
-    uint64_t dynamic = (uint64_t)mod0 + (int32_t)rd32(nso->image + mod0 + 4);
+    int64_t dynamic_signed = (int64_t)mod0 + (int32_t)rd32(nso->image + mod0 + 4);
+    if (dynamic_signed < 0 || (uint64_t)dynamic_signed >= nso->image_size)
+        return 0;
+    uint64_t dynamic = (uint64_t)dynamic_signed;
     int strtab32 = 0, symtab32 = 0, strtab64 = 0, symtab64 = 0;
-    for (int i = 0; i < 64 && dynamic + 8 * (uint64_t)(i + 1) <= nso->image_size; i++) {
+    // Do not assume the dynamic symbol/string table appears in the first 64 entries.
+    // Keep the scan bounded for malformed NSOs, and stop at DT_NULL as usual.
+    for (uint32_t i = 0; i < 4096 && (uint64_t)(i + 1) <= (nso->image_size - dynamic) / 8; i++) {
         int32_t tag = (int32_t)rd32(nso->image + dynamic + 8 * i);
         if (!tag)
             break;
         strtab32 |= tag == 5;
         symtab32 |= tag == 6;
     }
-    for (int i = 0; i < 64 && dynamic + 16 * (uint64_t)(i + 1) <= nso->image_size; i++) {
+    for (uint32_t i = 0; i < 4096 && (uint64_t)(i + 1) <= (nso->image_size - dynamic) / 16; i++) {
         int64_t tag = (int64_t)rd64(nso->image + dynamic + 16 * i);
         if (!tag)
             break;

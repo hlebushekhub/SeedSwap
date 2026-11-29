@@ -134,6 +134,7 @@ int pkg_programs(Pkg *base, Pkg *update, PkgProgram *out, int max);
 
 typedef struct {
     char name[128], publisher[96], display_version[32];
+    uint32_t supported_language_flag;
     uint8_t *icon;             // JPEG (malloc'd), or NULL
     size_t icon_size;
     uint64_t add_on_base_id;

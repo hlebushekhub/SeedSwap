@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "compat_words.h"
+#include "fixes.h"
 #include "crypto.h"
 #include "stage.h"
 #include "users.h"
@@ -486,6 +487,7 @@ void lib_load(Library *L) {
             Game *g = &L->games[L->count++];
             memset(g, 0, sizeof(*g));
             g->host = -1;
+            snprintf(g->language, sizeof(g->language), "auto");
             g->romfs_size = g->exefs_size = -1;
             char dir[256], p[300];
             snprintf(dir, sizeof(dir), SS_ROOT "/games/%s", e[i].name);
@@ -514,6 +516,9 @@ void lib_load(Library *L) {
                 ini_get(ini, "dlc_names", g->dlc_names, sizeof(g->dlc_names));
                 ini_get(ini, "target_npdm", g->target_npdm, sizeof(g->target_npdm));
                 ini_get(ini, "target_npdm_sha256", g->target_npdm_sha256, sizeof(g->target_npdm_sha256));
+                char supported[16] = "";
+                if (ini_get(ini, "supported_languages", supported, sizeof(supported)) && supported[0])
+                    g->supported_languages = (uint32_t)strtoul(supported, NULL, 16);
                 char edition[24] = "", s2_flag[8] = "", upgrade[24] = "", upgrade_mode[24] = "", aoc_mount[32] = "";
                 char dlc_signed[200] = "", aoc_verification[32] = "";
                 ini_get(ini, "edition", edition, sizeof(edition));
@@ -548,6 +553,17 @@ void lib_load(Library *L) {
                 g->save_only = !strcmp(save_only, "1");
                 free(ini);
             } else g->version_code = -1;
+            snprintf(p, sizeof(p), "%s/language.ini", dir);
+            char *language_ini = read_text(VFS_SD, p, 4096);
+            if (language_ini) {
+                char language_version[32] = "";
+                ini_get(language_ini, "language", g->language, sizeof(g->language));
+                ini_get(language_ini, "version_code", language_version, sizeof(language_version));
+                if (language_version[0] && strtoll(language_version, NULL, 10) != g->version_code)
+                    snprintf(g->language, sizeof(g->language), "auto");
+                free(language_ini);
+            }
+            if (!g->language[0]) snprintf(g->language, sizeof(g->language), "auto");
             if (!g->name[0]) memcpy(g->name, g->id, strlen(g->id) + 1);  // id[24] fits name[128]
             if (!g->title_id && strlen(g->id) == 16) g->title_id = strtoull(g->id, NULL, 16);  // ids are program ids
             int64_t rs = -1, es = -1, split_bytes = -1;
@@ -826,6 +842,10 @@ bool lib_compat_wanted(const Library *L, int idx) {
 
 bool lib_compat(Library *L, int idx, bool apply, ProgressFn cb, char *err, size_t errn) {
     Game *g = &L->games[idx];
+    if (strcmp(g->language, "auto")) {
+        snprintf(err, errn, "Restore Automatic language for this game before changing Nintendo compatibility patches.");
+        return false;
+    }
     if ((g->title_id >> 56) == 0x04) {
         snprintf(err, errn, "The compatibility patcher is Switch 1-only; native Switch 2 titles are left untouched.");
         return false;
@@ -840,6 +860,10 @@ bool lib_compat(Library *L, int idx, bool apply, ProgressFn cb, char *err, size_
 
 bool lib_compat_revert(Library *L, int idx, char *err, size_t errn) {
     Game *g = &L->games[idx];
+    if (strcmp(g->language, "auto")) {
+        snprintf(err, errn, "Restore Automatic language for this game before reverting Nintendo compatibility patches.");
+        return false;
+    }
     if ((g->title_id >> 56) == 0x04) {
         snprintf(err, errn, "The compatibility patcher is Switch 1-only; native Switch 2 titles are left untouched.");
         return false;
@@ -852,6 +876,41 @@ bool lib_compat_revert(Library *L, int idx, char *err, size_t errn) {
     if (!compat_revert(exefs, gdir, &g->compat, err, errn)) return false;
     // the image put back may have been made for another host
     return g->host < 0 || fit_host(L, g->host, g, exefs, NULL, err, errn);
+}
+
+bool lib_language_set(Library *L, int idx, const char *tag, ProgressFn cb, char *err, size_t errn) {
+    if (err && errn) err[0] = 0;
+    if (!L || idx < 0 || idx >= L->count || !tag || !tag[0]) {
+        snprintf(err, errn, "The selected game or language is no longer available.");
+        return false;
+    }
+    Game *g = &L->games[idx];
+    if (strcmp(tag, "auto")) {
+        uint64_t code = fixes_language_code(tag);
+        uint32_t flag = fixes_language_flag(tag);
+        if (!code) {
+            snprintf(err, errn, "Unknown language code: %s", tag);
+            return false;
+        }
+        if (g->supported_languages && (!flag || !(g->supported_languages & flag))) {
+            snprintf(err, errn, "%s is not listed as a supported language for this game.", tag);
+            return false;
+        }
+        if ((g->title_id >> 56) != 0x04 && lib_compat_wanted(L, idx)) {
+            snprintf(err, errn, "Apply the Switch 1 compatibility patches first, then set the language. This keeps both patches reversible.");
+            return false;
+        }
+    }
+    char exefs[256], gdir[160];
+    if (!compat_paths(L, g, exefs, sizeof(exefs), gdir, sizeof(gdir))) {
+        snprintf(err, errn, "This entry has no game ExeFS on the SD card.");
+        return false;
+    }
+    if (!language_set(exefs, gdir, tag, g->version_code, cb, err, errn)) return false;
+    snprintf(g->language, sizeof(g->language), "%s", tag);
+    compat_load(exefs, gdir, &g->compat);
+    app_log("game language set: %s -> %s", g->id, tag);
+    return true;
 }
 
 const char *lib_dlc_blocker(const Library *L, int idx) {

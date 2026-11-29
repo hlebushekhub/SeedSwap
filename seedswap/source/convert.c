@@ -7,6 +7,7 @@
 #include <strings.h>
 
 #include "compat/nsofile.h"
+#include "compat_game.h"
 #include "compat_words.h"
 #include "crypto.h"
 #include "fixes.h"
@@ -176,6 +177,7 @@ bool convert_plan(const Library *L, const char *base_path, const char *update_pa
         if (nca_open(d.base, progs[i].base_entry, &base, e2, sizeof(e2))) {
             bool up = c->with_update && nca_open(d.update, progs[i].patch_entry, &upd, e2, sizeof(e2));
             stage_romfs_size(&base, up ? &upd : NULL, &c->romfs_size, e2, sizeof(e2));
+            c->romfs_packed = stage_romfs_packed(&base, up ? &upd : NULL);
             if (up) nca_close(&upd);
             nca_close(&base);
         }
@@ -208,7 +210,7 @@ const char *convert_blocker(const Library *L, const ConvertPlan *plan, int progr
                    "to another game first.";
     }
     // room: the new game data and code image beside whatever is there
-    uint64_t need = c->romfs_size + STAGE_EXEFS_PAD + 64ull * 1024 * 1024;
+    uint64_t need = c->romfs_size * (c->romfs_packed ? 2 : 1) + STAGE_EXEFS_PAD + 64ull * 1024 * 1024;
     if (plan->sd_free >= 0 && (uint64_t)plan->sd_free < need) {
         snprintf(why, sizeof(why), "Not enough room on the SD card: the game needs %.2f GB while it is built, %.2f GB are "
                  "free.%s", (double)need / 1e9, (double)plan->sd_free / 1e9,
@@ -572,6 +574,8 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
     if (!stage_romfs(&base, have_patch ? &patch : NULL, part_romfs, scaled, &rr, err, errn)) goto done;
     app_log("convert %s: romfs.bin %llu bytes, %d levels checked, %s, %llu restarts of compressed reads", id,
             (unsigned long long)rr.size, rr.levels, rr.patched ? "base + update" : "base", (unsigned long long)rr.restarts);
+    if (rr.packed)
+        app_log("convert %s: game data stored packed (%llu bytes), unpacked", id, (unsigned long long)rr.packed_size);
     if (cb) cb(0.97f, "Writing the code image");
     if (!write_checked(part_exefs, image, stage_image_size(unpadded), err, errn)) {
         vfs_delete(VFS_SD, part_romfs);
@@ -663,6 +667,8 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
     ini_add(f, &nf, "version", version);
     snprintf(num, sizeof(num), "%lld", (long long)version_code);
     ini_add(f, &nf, "version_code", num);
+    snprintf(num, sizeof(num), "%08X", have_ctl ? ctl.supported_language_flag : 0);
+    ini_add(f, &nf, "supported_languages", num);
     snprintf(num, sizeof(num), "%u", plan->base_version);
     ini_add(f, &nf, "base_version_code", num);
     ini_add(f, &nf, "title_id", tid);
@@ -717,6 +723,12 @@ bool convert_run(Library *L, const ConvertPlan *plan, int program, bool allow_ol
     } else snprintf(res->compat, sizeof(res->compat), "not applied, the patcher file isn't on the SD card");
     dlc_again(old_dlc, keys_path, folder, gdir, c->program_id, version_code, res);
 
+    if (res->replaced) {
+        snprintf(path, sizeof(path), "%s/language.ini", gdir);
+        vfs_delete(VFS_SD, path);
+        snprintf(path, sizeof(path), "%s/%s", gdir, LANGUAGE_ORIGINAL);
+        vfs_delete(VFS_SD, path);
+    }
     snprintf(res->id, sizeof(res->id), "%s", id);
     snprintf(res->name, sizeof(res->name), "%s", name);
     snprintf(res->version, sizeof(res->version), "%s", version);

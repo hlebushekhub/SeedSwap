@@ -639,6 +639,7 @@ static bool read_control(Pkg *p, int entry, PkgControl *out) {
         return false;
     }
     memset(out, 0, sizeof(*out));
+    out->supported_language_flag = rd32(nacp + 0x302c);
     int lang = -1;
     for (int i = 0; i < 16; i++)
         if (nacp[i * 0x300] && (lang < 0 || i == 0)) lang = i;

@@ -44,3 +44,8 @@ int fixes_apply(uint64_t program_id, FixModule *modules, int count, FixRecord *o
 long long fixes_defined(const NsoImage *nso, const char *name);
 // Whether main imports a symbol (for the permission sentences).
 bool fixes_imports(const NsoImage *nso, const char *name);
+// Nintendo language-code helpers and per-module nn::oe::GetDesiredLanguage override.
+uint64_t fixes_language_code(const char *tag);
+uint32_t fixes_language_flag(const char *tag);
+// Returns the number of import stubs patched; 0 means the module does not use this API.
+int fixes_language_override(NsoImage *nso, uint64_t language_code);

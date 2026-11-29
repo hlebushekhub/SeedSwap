@@ -7,6 +7,7 @@
 
 #include "compat/compat.h"
 #include "compat/nsofile.h"
+#include "fixes.h"
 
 #define CHUNK (1024 * 1024)
 #define HEADER_MAX 0x8000
@@ -21,6 +22,11 @@ bool compat_patcher_present(void) {
 
 static void hex16(const uint8_t *digest, char out[17]) {
     for (int i = 0; i < 8; i++)
+        snprintf(out + 2 * i, 3, "%02x", digest[i]);
+}
+
+static void hex32(const uint8_t *digest, char out[65]) {
+    for (int i = 0; i < 32; i++)
         snprintf(out + 2 * i, 3, "%02x", digest[i]);
 }
 
@@ -393,4 +399,318 @@ bool compat_revert(const char *exefs_path, const char *game_dir, CompatInfo *out
     save_info(game_dir, out, key, 0);
     app_log("Nintendo patches removed: %s is the image from before again", exefs_path);
     return true;
+}
+
+// ---- per-game language override
+static bool copy_vfs_file(const char *src, const char *dst, ProgressFn cb, char *err, size_t errn) {
+    bool is_dir = false;
+    int64_t size = 0;
+    if (vfs_stat(VFS_SD, src, &is_dir, &size) != 0 || is_dir || size < 0) {
+        snprintf(err, errn, "language source is missing: %s", src);
+        return false;
+    }
+    if (vfs_stat(VFS_SD, dst, NULL, NULL) == 0) vfs_delete(VFS_SD, dst);
+    if (vfs_create(VFS_SD, dst, size) != 0) {
+        snprintf(err, errn, "cannot create language copy: %s", dst);
+        return false;
+    }
+    VfsFile *in = vfs_open(VFS_SD, src, false);
+    VfsFile *out = vfs_open(VFS_SD, dst, true);
+    if (!in || !out) {
+        if (in) vfs_close(in);
+        if (out) vfs_close(out);
+        vfs_delete(VFS_SD, dst);
+        snprintf(err, errn, "cannot open language copy");
+        return false;
+    }
+    uint8_t *buf = malloc(0x20000);
+    if (!buf) {
+        vfs_close(in); vfs_close(out); vfs_delete(VFS_SD, dst);
+        snprintf(err, errn, "not enough memory to copy ExeFS");
+        return false;
+    }
+    bool ok = true;
+    for (int64_t off = 0; off < size; ) {
+        size_t want = (size_t)((size - off) > 0x20000 ? 0x20000 : (size - off));
+        size_t got = 0;
+        if (vfs_read(in, off, buf, want, &got) != 0 || got != want ||
+            vfs_write(out, off, buf, got) != 0) {
+            ok = false;
+            break;
+        }
+        off += (int64_t)got;
+        if (cb && !cb(size ? (float)off / (float)size : 1.0f, "Backing up original ExeFS")) {
+            ok = false;
+            snprintf(err, errn, "language backup cancelled");
+            break;
+        }
+    }
+    if (ok && vfs_flush(out) != 0) ok = false;
+    free(buf);
+    vfs_close(in);
+    vfs_close(out);
+    if (!ok) {
+        vfs_delete(VFS_SD, dst);
+        if (!err[0]) snprintf(err, errn, "failed to copy original ExeFS");
+        return false;
+    }
+    return true;
+}
+
+static bool swap_language_image(const char *exefs_path, const char *part, char *err, size_t errn) {
+    char old[640];
+    snprintf(old, sizeof(old), "%s.language-old", exefs_path);
+    if (vfs_stat(VFS_SD, old, NULL, NULL) == 0) vfs_delete(VFS_SD, old);
+    if (vfs_rename(VFS_SD, exefs_path, old) != 0) {
+        snprintf(err, errn, "cannot move current ExeFS aside");
+        return false;
+    }
+    if (vfs_rename(VFS_SD, part, exefs_path) != 0) {
+        vfs_rename(VFS_SD, old, exefs_path);
+        snprintf(err, errn, "cannot install language-patched ExeFS; original restored");
+        return false;
+    }
+    vfs_delete(VFS_SD, old);
+    return true;
+}
+
+static bool language_info_write(const char *path, const char *tag, const char *backup_sha,
+                                int64_t backup_size, int64_t version_code, char *err, size_t errn) {
+    char text[512];
+    snprintf(text, sizeof(text),
+             "language=%s\nbackup_file=%s\nbackup_size=%lld\nbackup_sha256=%s\nversion_code=%lld\n",
+             tag && tag[0] ? tag : "auto", LANGUAGE_ORIGINAL,
+             (long long)backup_size, backup_sha ? backup_sha : "", (long long)version_code);
+    if (!write_text(VFS_SD, path, text)) {
+        snprintf(err, errn, "could not save language.ini");
+        return false;
+    }
+    return true;
+}
+
+bool language_set(const char *exefs_path, const char *game_dir, const char *tag, int64_t version_code,
+                  ProgressFn cb, char *err, size_t errn) {
+    if (err && errn) err[0] = 0;
+    if (!exefs_path || !game_dir || !tag || !tag[0]) {
+        snprintf(err, errn, "invalid language request");
+        return false;
+    }
+
+    char backup[512], info_path[512], part[640];
+    snprintf(backup, sizeof(backup), "%s/%s", game_dir, LANGUAGE_ORIGINAL);
+    snprintf(info_path, sizeof(info_path), "%s/language.ini", game_dir);
+    snprintf(part, sizeof(part), "%s.language-part", exefs_path);
+    if (vfs_stat(VFS_SD, part, NULL, NULL) == 0) vfs_delete(VFS_SD, part);
+
+    char old_key[17] = {0}, new_key[17] = {0};
+    compat_image_key(exefs_path, old_key);
+
+    bool info_dir = false;
+    bool info_exists = vfs_stat(VFS_SD, info_path, &info_dir, NULL) == 0 && !info_dir;
+    char *old_info = read_text(VFS_SD, info_path, 4096);
+    char current_tag[16] = "auto";
+    char recorded_sha[65] = {0};
+    char recorded_size[32] = {0};
+    char recorded_version[32] = {0};
+    if (info_exists && !old_info) {
+        snprintf(err, errn, "language settings exist but cannot be read; refusing to modify the game");
+        return false;
+    }
+    if (old_info) {
+        if (!ini_get(old_info, "language", current_tag, sizeof(current_tag))) {
+            free(old_info);
+            snprintf(err, errn, "language settings are incomplete; refusing to modify the game");
+            return false;
+        }
+        ini_get(old_info, "backup_sha256", recorded_sha, sizeof(recorded_sha));
+        ini_get(old_info, "backup_size", recorded_size, sizeof(recorded_size));
+        ini_get(old_info, "version_code", recorded_version, sizeof(recorded_version));
+    }
+
+    bool backup_dir = false;
+    int64_t backup_size = 0;
+    bool have_backup = vfs_stat(VFS_SD, backup, &backup_dir, &backup_size) == 0 && !backup_dir && backup_size > 0;
+    char backup_sha[65] = {0};
+    if (have_backup && (!old_info || !recorded_sha[0] || !recorded_size[0] || !recorded_version[0])) {
+        free(old_info);
+        snprintf(err, errn, "an unverified language backup exists; no game files were changed. Preserve it for recovery.");
+        return false;
+    }
+    if (have_backup && strtoll(recorded_version, NULL, 10) != version_code) {
+        free(old_info);
+        snprintf(err, errn, "the game version changed while a language backup exists; refusing to overwrite or discard that backup");
+        return false;
+    }
+    if (have_backup) {
+        int64_t current_exefs_size = 0;
+        if (vfs_stat(VFS_SD, exefs_path, NULL, &current_exefs_size) != 0 || current_exefs_size != backup_size) {
+            free(old_info);
+            snprintf(err, errn, "language backup size does not match this game's current ExeFS");
+            return false;
+        }
+        uint8_t backup_digest[32];
+        if (!hash_file(backup, backup_size, backup_digest, NULL)) {
+            free(old_info);
+            snprintf(err, errn, "language backup could not be read");
+            return false;
+        }
+        hex32(backup_digest, backup_sha);
+        if ((recorded_sha[0] && strcmp(recorded_sha, backup_sha)) ||
+            (recorded_size[0] && strtoll(recorded_size, NULL, 10) != backup_size)) {
+            free(old_info);
+            snprintf(err, errn, "language backup failed its integrity check; refusing to overwrite the game");
+            return false;
+        }
+    }
+
+    if (!have_backup && strcmp(current_tag, "auto")) {
+        free(old_info);
+        snprintf(err, errn, "the active language override has lost its original ExeFS backup; no files were changed");
+        return false;
+    }
+
+    if (!strcmp(tag, "auto")) {
+        if (!have_backup) {
+            free(old_info);
+            if (!language_info_write(info_path, "auto", "", 0, version_code, err, errn)) return false;
+            return true;
+        }
+        if (!copy_vfs_file(backup, part, cb, err, errn)) {
+            free(old_info);
+            return false;
+        }
+        uint8_t expected_digest[32], restored_digest[32];
+        if (!hash_file(backup, backup_size, expected_digest, NULL) ||
+            !hash_file(part, backup_size, restored_digest, NULL) ||
+            memcmp(expected_digest, restored_digest, 32)) {
+            vfs_delete(VFS_SD, part);
+            free(old_info);
+            snprintf(err, errn, "restored original ExeFS failed read-back verification");
+            return false;
+        }
+        if (!swap_language_image(exefs_path, part, err, errn)) {
+            vfs_delete(VFS_SD, part);
+            free(old_info);
+            return false;
+        }
+        compat_image_key(exefs_path, new_key);
+        if (old_key[0] && new_key[0]) compat_rekey(game_dir, old_key, new_key);
+        bool ok = language_info_write(info_path, "auto", backup_sha, backup_size, version_code, err, errn);
+        free(old_info);
+        if (cb) cb(1.0f, "Original language restored");
+        return ok;
+    }
+
+    uint64_t code = fixes_language_code(tag);
+    if (!code) {
+        free(old_info);
+        snprintf(err, errn, "unsupported language code: %s", tag);
+        return false;
+    }
+
+    if (!have_backup) {
+        if (strcmp(current_tag, "auto")) {
+            free(old_info);
+            snprintf(err, errn, "language override is recorded but its original ExeFS backup is missing");
+            return false;
+        }
+        if (!copy_vfs_file(exefs_path, backup, cb, err, errn)) {
+            free(old_info);
+            return false;
+        }
+        have_backup = true;
+        uint8_t backup_digest[32];
+        if (vfs_stat(VFS_SD, backup, NULL, &backup_size) != 0 ||
+            !hash_file(backup, backup_size, backup_digest, NULL)) {
+            free(old_info);
+            vfs_delete(VFS_SD, backup);
+            snprintf(err, errn, "could not verify original ExeFS backup");
+            return false;
+        }
+        hex32(backup_digest, backup_sha);
+    }
+
+    if (!strcmp(current_tag, tag)) {
+        free(old_info);
+        if (cb) cb(1.0f, "Language override already selected");
+        return true;
+    }
+
+    VfsFile *src = vfs_open(VFS_SD, backup, false);
+    if (!src) {
+        free(old_info);
+        snprintf(err, errn, "cannot open original ExeFS backup");
+        return false;
+    }
+    Exefs x;
+    memset(&x, 0, sizeof(x));
+    if (!exefs_open(src, &x)) {
+        vfs_close(src);
+        free(old_info);
+        snprintf(err, errn, "original ExeFS is not a valid PFS0 image");
+        return false;
+    }
+
+    size_t main_size = (size_t)x.entries[x.main_index].size;
+    uint8_t *main_file = malloc(main_size);
+    NsoImage main;
+    memset(&main, 0, sizeof(main));
+    uint8_t *new_main = NULL;
+    size_t new_main_size = 0;
+    char nso_error[160] = {0};
+    bool ok = main_file && read_at(src, (int64_t)x.entries[x.main_index].offset, main_file, main_size) &&
+              nso_load(main_file, main_size, &main, nso_error, sizeof(nso_error)) == 0;
+    if (!ok) {
+        snprintf(err, errn, "could not load the game's main NSO%s%s",
+                 nso_error[0] ? ": " : "", nso_error);
+        goto language_cleanup;
+    }
+
+    int patched = fixes_language_override(&main, code);
+    if (patched <= 0) {
+        snprintf(err, errn, patched == 0
+            ? "this game does not import nn::oe::GetDesiredLanguage from main; no safe override is available"
+            : "the game's language import stub did not match the expected AArch64 layout");
+        ok = false;
+        goto language_cleanup;
+    }
+    if (nso_build(&main, 1u, &new_main, &new_main_size) != 0) {
+        snprintf(err, errn, "could not rebuild the main NSO after language patching");
+        ok = false;
+        goto language_cleanup;
+    }
+
+    uint8_t written_digest[32];
+    if (!write_image(src, &x, new_main, new_main_size, part, written_digest, cb)) {
+        snprintf(err, errn, "could not write the language-patched ExeFS");
+        ok = false;
+        goto language_cleanup;
+    }
+    uint8_t verify_digest[32];
+    if (!hash_file(part, x.file_size, verify_digest, cb) || memcmp(written_digest, verify_digest, 32)) {
+        snprintf(err, errn, "language-patched ExeFS failed read-back verification");
+        vfs_delete(VFS_SD, part);
+        ok = false;
+        goto language_cleanup;
+    }
+    if (!swap_language_image(exefs_path, part, err, errn)) {
+        vfs_delete(VFS_SD, part);
+        ok = false;
+        goto language_cleanup;
+    }
+
+    compat_image_key(exefs_path, new_key);
+    if (old_key[0] && new_key[0]) compat_rekey(game_dir, old_key, new_key);
+    ok = language_info_write(info_path, tag, backup_sha, backup_size, version_code, err, errn);
+    if (ok) app_log("language override: %s; patched %d nn::oe::GetDesiredLanguage import stub(s)", tag, patched);
+
+language_cleanup:
+    if (new_main) free(new_main);
+    nso_free(&main);
+    free(main_file);
+    vfs_close(src);
+    free(old_info);
+    if (!ok) vfs_delete(VFS_SD, part);
+    if (ok && cb) cb(1.0f, "Language override ready");
+    return ok;
 }
